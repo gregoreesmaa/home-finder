@@ -12,7 +12,7 @@
     "dev": "turbo run dev",
     "build": "turbo run build",
     "test": "turbo run test",
-    "test:python": "python3 -m pytest services/scoring/tests -q",
+    "test:python": "node -e \"const {spawnSync}=require('node:child_process');const py=['python3','python'].find(c=>spawnSync(c,['--version'],{stdio:'ignore'}).status===0);if(!py){console.error('Python 3 not found');process.exit(1);}process.exit(spawnSync(py,['-m','pytest','services/scoring/tests','-q',...process.argv.slice(1)],{stdio:'inherit'}).status??1)\"",
     "test:e2e": "npm run test:e2e --workspace @home-finder/web",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit -p apps/web/tsconfig.json"

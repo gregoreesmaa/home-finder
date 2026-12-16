@@ -51,4 +51,16 @@ describe("filters (D4: shareable URL params on live data)", () => {
       "Tartu maakond",
     ]);
   });
+
+  it("minLiv filters against score_weighted when present, falling back to score_livability", () => {
+    const weighted = MOCK_LISTINGS.map((l) =>
+      l.id === "tartu-karlova"
+        ? { ...l, score_weighted: 92 } // base 64 -> boosted above 85
+        : l.id === "tallinn-kalamaja"
+          ? { ...l, score_weighted: 70 } // base 88 -> lowered below 85
+          : { ...l, score_weighted: null }, // parnu-rannarajoon base 95 -> fallback
+    );
+    const out = applyFilters(weighted, { ...EMPTY_FILTERS, minLiv: 85 });
+    expect(out.map((l) => l.id)).toEqual(["tartu-karlova", "parnu-rannarajoon"]);
+  });
 });

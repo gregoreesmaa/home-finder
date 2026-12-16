@@ -5,7 +5,7 @@ import { loadWindowRaster } from "../../../../../lib/server/snapshot";
 export const dynamic = "force-dynamic";
 
 function num(v: string | null): number | null {
-  if (v === null) return null;
+  if (v === null || v.trim() === "") return null;
   const n = Number(v);
   return Number.isFinite(n) ? n : null;
 }
@@ -31,10 +31,22 @@ export async function GET(
   const minlat = num(url.searchParams.get("minlat"));
   const maxlon = num(url.searchParams.get("maxlon"));
   const maxlat = num(url.searchParams.get("maxlat"));
-  const cols = num(url.searchParams.get("cols")) ?? 256;
-  const rows = num(url.searchParams.get("rows")) ?? 256;
-  if (minlon === null || minlat === null || maxlon === null || maxlat === null) {
+  const colsRaw = url.searchParams.get("cols");
+  const rowsRaw = url.searchParams.get("rows");
+  const cols = colsRaw === null ? 256 : num(colsRaw);
+  const rows = rowsRaw === null ? 256 : num(rowsRaw);
+  if (
+    minlon === null ||
+    minlat === null ||
+    maxlon === null ||
+    maxlat === null ||
+    minlon >= maxlon ||
+    minlat >= maxlat
+  ) {
     return NextResponse.json({ error: "bad bbox" }, { status: 400 });
+  }
+  if (cols === null || rows === null || cols <= 0 || rows <= 0) {
+    return NextResponse.json({ error: "bad dimensions" }, { status: 400 });
   }
   const win = await loadWindowRaster(
     def.id,

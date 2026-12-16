@@ -580,3 +580,125 @@ export function parseStoredAggregate(raw: unknown): StoredAggregateState | null 
   const mode = typeof body.mode === "string" ? body.mode : "average";
   return { weights, multipliers, mode };
 }
+
+/** Subjective buyer profile preset for the aggregate view. */
+export interface AggregatePreset {
+  id: string;
+  label: string;
+  description: string;
+  multipliers: Record<AggregateCategory, number>;
+  weights?: Partial<Record<LayerId, number>>;
+}
+
+/** Curated Tallinn buyer profiles on the 0..2 slider grid. */
+export const AGGREGATE_PRESETS: readonly AggregatePreset[] = [
+  {
+    id: "balanced",
+    label: "Tasakaalus (Tallinn)",
+    description: "Tasakaalustatud vaikeprofiil — ühistransport, poed, rohelus ja vaikus",
+    multipliers: { ...DEFAULT_CATEGORY_MULTIPLIERS },
+  },
+  {
+    id: "family",
+    label: "Pere lastega",
+    description: "Koolid, lasteaiad, mänguväljakud, turvalisus, tervis ja pargid esikohal",
+    multipliers: {
+      nature: 1.5,
+      stores: 1.25,
+      transport: 1.25,
+      health: 1.5,
+      safety: 1.75,
+      education: 2,
+      leisure: 1,
+      housing: 1,
+      environment: 1.25,
+      utilities: 1,
+      community: 1,
+    },
+    weights: {
+      schools: 2,
+      ehis_school: 2,
+      ehis_kindergarten: 2,
+      harno: 2,
+      manguvaljakud: 2,
+      parks: 1.75,
+      nightlife: 0,
+    },
+  },
+  {
+    id: "carfree",
+    label: "Autovaba kesklinn",
+    description: "Ühistransport, kõnnitavus, rattateed, igapäevapoed ja kohvikud",
+    multipliers: {
+      nature: 1,
+      stores: 1.75,
+      transport: 2,
+      health: 1,
+      safety: 1,
+      education: 0.75,
+      leisure: 1.25,
+      housing: 1,
+      environment: 1,
+      utilities: 1,
+      community: 1.25,
+    },
+    weights: {
+      transit: 2,
+      gtfsstops: 2,
+      walkability: 2,
+      blockwalk: 2,
+      cycling: 2,
+      gbfs: 1.75,
+      dailyshop: 2,
+      grocery: 2,
+      thirdplace: 1.75,
+      parking: 0,
+      carfriction: 0,
+    },
+  },
+  {
+    id: "quiet_green",
+    label: "Vaikne ja roheline",
+    description: "Vaikus, pargid, mets, puhas keskkond ja vähene linnamüra",
+    multipliers: {
+      nature: 2,
+      stores: 1,
+      transport: 0.75,
+      health: 1.25,
+      safety: 1.25,
+      education: 0.75,
+      leisure: 1,
+      housing: 1,
+      environment: 1.75,
+      utilities: 1,
+      community: 0.75,
+    },
+    weights: {
+      noise: 2,
+      parks: 2,
+      forest: 1.5,
+      forage: 1,
+      odorsrc: 2,
+      industprox: 2,
+      commbleed: 1.75,
+      strsat: 1.5,
+      nightlife: 0,
+      activity: 0.25,
+    },
+  },
+];
+
+/**
+ * Resolve a preset by id into complete `weights` and `multipliers` maps
+ * ready to apply to the aggregate view. Returns null for unknown ids.
+ */
+export function applyPreset(
+  presetId: string,
+): { weights: Record<string, number>; multipliers: Record<string, number> } | null {
+  const preset = AGGREGATE_PRESETS.find((p) => p.id === presetId);
+  if (!preset) return null;
+  return {
+    weights: { ...DEFAULT_WEIGHTS, ...(preset.weights ?? {}) },
+    multipliers: { ...preset.multipliers },
+  };
+}

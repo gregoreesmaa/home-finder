@@ -8,6 +8,7 @@ export interface Rankable {
   score_livability: number; // 0..100
   discount_pct: number; // % below predicted market, positive = steal
   score_combined?: number;
+  score_weighted?: number | null;
 }
 
 /** Map discount_pct in [-15, +25] onto [0, 1]. Clamped. */
@@ -37,7 +38,7 @@ export function withCombined<T extends Rankable>(l: T): T & { score_combined: nu
 export function sortListings<T extends Rankable>(listings: T[], sort: SortMode): T[] {
   const key =
     sort === "livability"
-      ? (l: T) => l.score_livability
+      ? (l: T) => l.score_weighted ?? l.score_livability
       : sort === "deal"
         ? (l: T) => l.discount_pct
         : (l: T) => l.score_combined ?? combinedScore(l.score_livability, l.discount_pct);

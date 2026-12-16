@@ -43,7 +43,7 @@ export function applyFilters(listings: MockListing[], f: Filters): MockListing[]
       (f.county === "" || l.county === f.county) &&
       (f.maxPrice === null || l.price <= f.maxPrice) &&
       (f.minRooms === null || (l.rooms ?? 0) >= f.minRooms) &&
-      (f.minLiv === null || l.score_livability >= f.minLiv),
+      (f.minLiv === null || (l.score_weighted ?? l.score_livability) >= f.minLiv),
   );
 }
 

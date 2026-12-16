@@ -1,6 +1,7 @@
 "use client";
 
 import { Suspense, useEffect, useMemo, useState } from "react";
+import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { SortBar } from "../components/SortBar";
 import { FilterBar } from "../components/FilterBar";
@@ -161,6 +162,13 @@ function HomeInner() {
 
   return (
     <main>
+      <nav
+        aria-label="Kaardivaated"
+        style={{ display: "flex", gap: "1rem", marginBottom: "0.75rem", fontSize: "0.95rem" }}
+      >
+        <Link href="/layers">Kihid (170+)</Link>
+        <Link href="/layers/aggregate">Kombineeritud kaart</Link>
+      </nav>
       <h1>Kodud Eestis — parimast halvimani</h1>
       <SortBar
         value={sort}

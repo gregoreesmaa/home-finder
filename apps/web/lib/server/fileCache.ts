@@ -25,6 +25,16 @@ interface CacheEntry<T> {
 // filename-safe everywhere and never traverse.
 const SAFE_KEY = /^[A-Za-z0-9][A-Za-z0-9:_.,-]*$/;
 
+/**
+ * Percent-encode Windows-illegal filename characters (and `%` itself) so
+ * cache filenames are safe on both POSIX and Windows NTFS without collisions.
+ */
+function sanitizeFilename(key: string): string {
+  return key.replace(/[%:<>"|?*/\\]/g, (ch) =>
+    `%${ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}`,
+  );
+}
+
 /** In-flight loads, so concurrent misses share one upstream request. */
 const inflight = new Map<string, Promise<CachedResult<unknown>>>();
 
@@ -39,7 +49,7 @@ export async function cachedQuery<T>(args: {
     throw new Error(`unsafe cache key: ${key}`);
   }
   await mkdir(cacheDir, { recursive: true });
-  const path = join(cacheDir, `${key}.json`);
+  const path = join(cacheDir, `${sanitizeFilename(key)}.json`);
 
   const readEntry = async (): Promise<CacheEntry<T> | null> => {
     try {

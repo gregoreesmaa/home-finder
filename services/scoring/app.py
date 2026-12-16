@@ -14,6 +14,7 @@ so tests/CI (no DB) stay green and prod reads the real table.
 """
 
 import json
+import logging
 import math
 import os
 from typing import Any, Dict, List, Optional, Tuple
@@ -53,6 +54,8 @@ MOCK_LISTINGS = [
         "price_per_m2": 4200,
         "rooms": 3,
         "area_m2": 68,
+        "lat": 59.4372,
+        "lon": 24.7536,
         "score_livability": 88,
         "discount_pct": 10,
         "reasons": ["Harju keskmisest -5%", "12 min kesklinna"],
@@ -65,6 +68,8 @@ MOCK_LISTINGS = [
         "price_per_m2": 2600,
         "rooms": 2,
         "area_m2": 57,
+        "lat": 58.378,
+        "lon": 26.729,
         "score_livability": 64,
         "discount_pct": 18,
         "reasons": ["Turuennustusest -18% alla", "8 min ülikooli"],
@@ -77,6 +82,8 @@ MOCK_LISTINGS = [
         "price_per_m2": 3100,
         "rooms": 3,
         "area_m2": 64,
+        "lat": 58.3859,
+        "lon": 24.4989,
         "score_livability": 95,
         "discount_pct": -9,
         "reasons": ["Parim koolide ligipääs", "5 min randa"],
@@ -232,7 +239,8 @@ def _db_rows(sql: str, params: tuple = ()):
                 cur.execute(sql, params)
                 cols = [d[0] for d in cur.description]
                 return [dict(zip(cols, r)) for r in cur.fetchall()]
-    except Exception:
+    except Exception as exc:
+        logging.getLogger(__name__).warning("DB query failed, falling back to mock: %s", exc)
         return None
 
 

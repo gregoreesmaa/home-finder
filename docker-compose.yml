@@ -52,7 +52,7 @@ services:
     ports:
       - "3000:3000"
     volumes:
-      - ${HOME}/hf-data:/root/hf-data:ro
+      - ${HF_DATA_DIR:-${HOME:-${USERPROFILE}}/hf-data}:/root/hf-data:ro
     depends_on:
       - scoring
 

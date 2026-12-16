@@ -136,7 +136,17 @@ def _fake_pole(tmp_path, key_name, harvester_name, stub_body):
         stub_body, encoding="utf-8")
     (pole / "cache").mkdir(parents=True)
     (pole / "built").mkdir(parents=True)
-    env = dict(os.environ, HOME=str(tmp_path))
+    # Shim python3 to sys.executable so POSIX sh wrappers run the active
+    # interpreter (avoids Windows Store python3 alias exit 49).
+    shim_dir = tmp_path / "bin"
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    py_exe = sys.executable.replace("\\", "/")
+    shim = shim_dir / "python3"
+    shim.write_text('#!/bin/sh\nexec "%s" "$@"\n' % py_exe,
+                    encoding="utf-8", newline="\n")
+    shim.chmod(0o755)
+    path_val = str(shim_dir) + os.pathsep + os.environ.get("PATH", "")
+    env = dict(os.environ, HOME=str(tmp_path), PATH=path_val)
     return pole, env
 
 

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { LAYERS } from "./layers";
 import {
   AGGREGATE_LAYER_IDS,
@@ -124,7 +125,7 @@ describe("layer temporal classes (#801: no realtime layers)", () => {
     // on the pole (scripts/build + pole/harvesters). lib/server/ is
     // Next.js server code (Overpass proxy lives there) and *.test.ts
     // never ships, so both are out of scope by decision.
-    const libRoot = new URL(".", import.meta.url).pathname;
+    const libRoot = fileURLToPath(new URL(".", import.meta.url));
     const roots = [
       libRoot,
       join(libRoot, "../components"),

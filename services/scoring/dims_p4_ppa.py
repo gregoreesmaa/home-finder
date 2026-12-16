@@ -264,7 +264,12 @@ def fetch_ppa_snapshot(
                 raise RuntimeError(
                     "PPA vastas HTTP %s - vahemälu puutumata" % status
                 )
-            body = resp.read().decode("utf-8", errors="replace")
+            body = (
+                resp.read()
+                .decode("utf-8", errors="replace")
+                .replace("\r\n", "\n")
+                .replace("\r", "\n")
+            )
     except urllib.error.HTTPError as exc:
         if exc.code == 429:
             raise RuntimeError("PPA vastas 429 - peatu, ära reetry")
@@ -276,7 +281,7 @@ def fetch_ppa_snapshot(
             "PPA vastas ootamatu vorminguga (KohtNimetus puudub) - "
             "vahemälu puutumata"
         )
-    with open(path, "w", encoding="utf-8") as fh:
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(body)
     return body, "live"
 

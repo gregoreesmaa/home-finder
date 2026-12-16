@@ -45,24 +45,21 @@ export const COMBINE_MODE_LABEL: Record<CombineMode, string> = {
  * >= 0.75) showed an uncapped pull flattens dense viewports to 100%
  * orange and buries the #819 recalibrated ramp entirely.
  */
-export const CONTEST_SPREAD = 25;
+export const CONTEST_SPREAD = 35;
 
 /**
  * Cap on the contested-spread pull toward orange (#823): even a
- * maximally disagreed cell keeps half of its ramp color, so the best
- * visible cell still reads green and the worst still reads red while
- * contested areas keep a clear orange tint. Real-data check on the
- * Tallinn viewport above: cap 0.5 leaves ~3/4 of land cells reading
- * orange, with the extremes clearly green/red; 0.6 left the best cell
- * muddy (g-r of 4) and 1.0 left zero red/green cells. The spread
- * itself is still measured from raw layer values — only the paint is
- * capped, never the disagreement.
+ * maximally disagreed cell keeps most of its ramp color, so the upper
+ * quartile still reads clearly green and the lower quartile clearly
+ * red while contested areas keep a subtle amber tint.
  */
-export const CONTEST_MAX_PULL = 0.5;
+export const CONTEST_MAX_PULL = 0.28;
 
-/** Ramp ends: unanimous bad / contested / unanimous good. */
+/** Ramp stops: unanimous bad -> red-orange -> contested -> lime -> unanimous good. */
 export const AGREE_RED: readonly [number, number, number] = [220, 38, 38];
+const AGREE_RED_ORANGE: readonly [number, number, number] = [236, 98, 25];
 export const AGREE_ORANGE: readonly [number, number, number] = [245, 158, 11];
+const AGREE_LIME: readonly [number, number, number] = [84, 184, 62];
 export const AGREE_GREEN: readonly [number, number, number] = [22, 163, 74];
 
 /** Opaque where known (like scoredToRgba); unknown stays transparent. */
@@ -221,57 +218,95 @@ export function combineStandardRasters(
 export interface ViewportScale {
   min: number;
   max: number;
+  spreadLow?: number;
+  spreadHigh?: number;
+}
+
+function percentile(sorted: number[], p: number): number {
+  if (sorted.length === 0) return NaN;
+  if (sorted.length === 1) return sorted[0];
+  const idx = p * (sorted.length - 1);
+  const lo = Math.floor(idx);
+  const hi = Math.ceil(idx);
+  if (lo === hi) return sorted[lo];
+  return sorted[lo] + (sorted[hi] - sorted[lo]) * (idx - lo);
 }
 
 /**
- * Min/max over the finite combined means; null when no cell is known.
- * Nodata cells (NaN / known 0) never enter the scale — they stay
- * transparent instead of anchoring an end of the ramp. Open-water
- * cells (#821, optional mask) are likewise excluded: sea extremes
- * must not stretch the land gradient.
+ * Robust viewport scale over the finite combined means; null when no
+ * cell is known. For fields with >= 20 finite non-water cells, uses
+ * p5/p95 (falling back to raw min/max if p95 - p5 <= 1e-6) so single-
+ * cell outliers cannot crush the residential bulk into a narrow band.
+ * When `spread` is present on >= 20 cells, also records p10/p90 as
+ * `spreadLow`/`spreadHigh` for relative disagreement tinting.
+ * Nodata cells (NaN / known 0) and open-water cells (#821) are
+ * excluded.
  */
 export function viewportScaleFor(
-  field: Pick<AggregateField, "mean">,
+  field: Pick<AggregateField, "mean"> & Partial<Pick<AggregateField, "spread">>,
   water?: Uint8Array | null,
 ): ViewportScale | null {
-  let min = Infinity;
-  let max = -Infinity;
+  const means: number[] = [];
+  const spreads: number[] = [];
+  const hasSpread = field.spread !== undefined;
   for (let k = 0; k < field.mean.length; k++) {
     if (water && water[k] === 1) continue;
     const m = field.mean[k];
     if (!Number.isFinite(m)) continue;
-    if (m < min) min = m;
-    if (m > max) max = m;
+    means.push(m);
+    if (hasSpread) {
+      const s = field.spread![k];
+      if (Number.isFinite(s)) spreads.push(s);
+    }
   }
-  if (!Number.isFinite(min) || !Number.isFinite(max)) return null;
+  if (means.length === 0) return null;
+  means.sort((a, b) => a - b);
+  const rawMin = means[0];
+  const rawMax = means[means.length - 1];
+  if (means.length < 20) {
+    return { min: rawMin, max: rawMax };
+  }
+  const p5 = percentile(means, 0.05);
+  const p95 = percentile(means, 0.95);
+  const min = p95 - p5 > 1e-6 ? p5 : rawMin;
+  const max = p95 - p5 > 1e-6 ? p95 : rawMax;
+  if (spreads.length >= 20) {
+    spreads.sort((a, b) => a - b);
+    return {
+      min,
+      max,
+      spreadLow: percentile(spreads, 0.1),
+      spreadHigh: percentile(spreads, 0.9),
+    };
+  }
   return { min, max };
 }
 
 /**
  * Map a raw combined mean onto the 0..100 ramp under a viewport
- * scale. A degenerate (uniform) viewport keeps the absolute value so
- * a uniformly good view does not flip to mid-orange; otherwise the
- * best visible cell reads 100 and the worst 0.
+ * scale. Output is clamped to [0, 100] so p5/p95 tails map cleanly
+ * to 0 and 100. A degenerate (uniform) viewport keeps the absolute
+ * value so a uniformly good view does not flip to mid-orange.
  */
-export function recalibratedMean(meanValue: number, scale: ViewportScale | null | undefined): number {
-  if (!scale) return meanValue;
+export function recalibratedMean(
+  meanValue: number,
+  scale: ViewportScale | null | undefined,
+): number {
+  if (!scale) return Math.min(100, Math.max(0, meanValue));
   const span = scale.max - scale.min;
-  if (!(span > 1e-9)) return meanValue;
-  return ((meanValue - scale.min) / span) * 100;
+  if (!(span > 1e-9)) return Math.min(100, Math.max(0, meanValue));
+  return Math.min(100, Math.max(0, ((meanValue - scale.min) / span) * 100));
 }
 
 /**
- * Agreement color for one cell: red->orange->green ramp by mean, then
- * pulled toward orange by disagreement. Unanimous 90+ reads green,
- * unanimous 10- reads red, middling reads orange-ish; a split cell
- * keeps an orange TINT but never flattens to pure orange — the pull
- * is capped at CONTEST_MAX_PULL (#823) so dense, high-spread
- * viewports still span green->red instead of reading all-orange.
+ * Agreement color for one cell: crisp 5-stop red->red-orange->orange->
+ * lime->green ramp by mean, then subtly pulled toward orange by
+ * disagreement (capped at CONTEST_MAX_PULL).
  *
- * With a viewport scale (#819) the ramp runs on the recalibrated mean
- * (best visible = green, worst visible = red) while the orange pull
- * still uses the RAW spread in goodness points — contested stays
- * contested, never normalized away.
+ * When a viewport scale provides `spreadLow`/`spreadHigh`, the pull
+ * tracks relative disagreement within the viewport so uniformly high-
+ * spread cities still show clear green/red structure while relatively
+ * more contested pockets get a subtle amber tint.
  */
 export function agreementColorFor(
   meanValue: number,
@@ -279,11 +314,27 @@ export function agreementColorFor(
   scale?: ViewportScale | null,
 ): [number, number, number] {
   const v = recalibratedMean(meanValue, scale);
-  const base =
-    v <= 50
-      ? lerp3(AGREE_RED, AGREE_ORANGE, v / 50)
-      : lerp3(AGREE_ORANGE, AGREE_GREEN, (v - 50) / 50);
-  const t = Math.min(CONTEST_MAX_PULL, Math.max(0, spreadValue / CONTEST_SPREAD));
+  let base: [number, number, number];
+  if (v <= 25) {
+    base = lerp3(AGREE_RED, AGREE_RED_ORANGE, v / 25);
+  } else if (v <= 50) {
+    base = lerp3(AGREE_RED_ORANGE, AGREE_ORANGE, (v - 25) / 25);
+  } else if (v <= 75) {
+    base = lerp3(AGREE_ORANGE, AGREE_LIME, (v - 50) / 25);
+  } else {
+    base = lerp3(AGREE_LIME, AGREE_GREEN, (v - 75) / 25);
+  }
+  let t: number;
+  if (
+    scale?.spreadLow !== undefined &&
+    scale?.spreadHigh !== undefined &&
+    scale.spreadHigh - scale.spreadLow > 1e-6
+  ) {
+    const rel = (spreadValue - scale.spreadLow) / (scale.spreadHigh - scale.spreadLow);
+    t = Math.min(CONTEST_MAX_PULL, Math.max(0, rel * CONTEST_MAX_PULL));
+  } else {
+    t = Math.min(CONTEST_MAX_PULL, Math.max(0, spreadValue / CONTEST_SPREAD));
+  }
   return lerp3(base, AGREE_ORANGE, t);
 }
 

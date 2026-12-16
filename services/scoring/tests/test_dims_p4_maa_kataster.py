@@ -308,11 +308,11 @@ def test_all_null_reasons_carry_honesty_markers():
 
 
 def test_cache_path_and_freshness(tmp_path):
+    import os
     dest = cache_path(str(tmp_path), "kkis.json")
-    assert dest.endswith("hf-p4-maa-kataster/kkis.json")
+    assert dest.endswith(os.path.join("hf-p4-maa-kataster", "kkis.json"))
     assert is_fresh(dest, 30) is False  # missing file is never fresh
     dest_path = cache_path(str(tmp_path), "wfs.xml")
-    import os
     os.makedirs(os.path.dirname(dest_path), exist_ok=True)
     with open(dest_path, "w") as fh:
         fh.write("<xml/>")

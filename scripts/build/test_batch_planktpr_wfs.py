@@ -139,4 +139,5 @@ def test_use_bands_drift():
     assert "commercial: 35" in ts
     assert "restricted: 20" in ts
     assert 'PLANKTPR_DECREE_STAGE = "kehtestatud"' in ts
-    assert "sigma: 0.5" in ts
+    assert "planktpr: 0.5" in ts
+    assert 'planktpr: { kind: "zones" }' in ts

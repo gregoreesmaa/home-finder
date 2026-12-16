@@ -95,6 +95,17 @@ describe("generic server file cache", () => {
     expect(readdirSync(dir)).toHaveLength(1);
   });
 
+  it("keeps distinct keys with colons vs underscores collision-free", async () => {
+    const dir = freshDir();
+    await cachedQuery({ cacheDir: dir, key: "a:b", ttlMs: 60_000, load: async () => "colon" });
+    await cachedQuery({ cacheDir: dir, key: "a_b", ttlMs: 60_000, load: async () => "under" });
+    expect(readdirSync(dir)).toHaveLength(2);
+    const r1 = await cachedQuery({ cacheDir: dir, key: "a:b", ttlMs: 60_000, load: async () => "x" });
+    const r2 = await cachedQuery({ cacheDir: dir, key: "a_b", ttlMs: 60_000, load: async () => "x" });
+    expect(r1.data).toBe("colon");
+    expect(r2.data).toBe("under");
+  });
+
   it("rejects path-traversal keys", async () => {
     const dir = freshDir();
     const load = vi.fn();

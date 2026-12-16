@@ -6,6 +6,7 @@
 import { describe, expect, it } from "vitest";
 import { LAYERS, bonusSpecFor } from "./layers";
 import {
+  AGGREGATE_PRESETS,
   CATEGORIES,
   CATEGORY_LABEL,
   DEFAULT_CATEGORY_MULTIPLIERS,
@@ -13,6 +14,7 @@ import {
   LAYER_CATEGORY,
   LEGACY_STORE_KEY,
   STORE_KEY,
+  applyPreset,
   cleanFactorMap,
   effectiveWeight,
   parseStoredAggregate,
@@ -272,5 +274,60 @@ describe("quick-trial toggles (#825)", () => {
     expect(cleanFactorMap({ a: 99 })).toEqual({ a: 2 });
     expect(cleanFactorMap(null)).toEqual({});
     expect(cleanFactorMap([1])).toEqual({});
+  });
+});
+
+describe("subjective Tallinn buyer presets", () => {
+  it("exports the four expected Tallinn buyer profiles on the 0..2 slider grid", () => {
+    expect(AGGREGATE_PRESETS.map((p) => p.id)).toEqual([
+      "balanced",
+      "family",
+      "carfree",
+      "quiet_green",
+    ]);
+    for (const preset of AGGREGATE_PRESETS) {
+      expect(preset.label.length).toBeGreaterThan(0);
+      expect(preset.description.length).toBeGreaterThan(0);
+      for (const c of CATEGORIES) {
+        const m = preset.multipliers[c];
+        expect(m).toBeGreaterThanOrEqual(0);
+        expect(m).toBeLessThanOrEqual(2);
+        expect(Number.isInteger(m / 0.25), `${preset.id}.${c} off 0.25 grid`).toBe(true);
+      }
+      if (preset.weights) {
+        for (const [k, w] of Object.entries(preset.weights)) {
+          expect(w).toBeGreaterThanOrEqual(0);
+          expect(w).toBeLessThanOrEqual(2);
+          expect(Number.isInteger((w as number) / 0.25), `${preset.id}.${k} off 0.25 grid`).toBe(
+            true,
+          );
+        }
+      }
+    }
+  });
+
+  it("applyPreset returns complete weights+multipliers and null for unknown ids", () => {
+    expect(applyPreset("does-not-exist")).toBeNull();
+
+    const balanced = applyPreset("balanced");
+    expect(balanced).not.toBeNull();
+    expect(balanced!.weights).toEqual(DEFAULT_WEIGHTS);
+    expect(balanced!.multipliers).toEqual(DEFAULT_CATEGORY_MULTIPLIERS);
+
+    const family = applyPreset("family");
+    expect(family).not.toBeNull();
+    expect(family!.multipliers.education).toBe(2);
+    expect(family!.weights.schools).toBe(2);
+    expect(family!.weights.nightlife).toBe(0);
+    // Unoverridden layers keep shipped defaults.
+    expect(family!.weights.grocery).toBe(DEFAULT_WEIGHTS.grocery);
+
+    const carfree = applyPreset("carfree");
+    expect(carfree!.multipliers.transport).toBe(2);
+    expect(carfree!.weights.parking).toBe(0);
+
+    const quiet = applyPreset("quiet_green");
+    expect(quiet!.multipliers.nature).toBe(2);
+    expect(quiet!.weights.noise).toBe(2);
   });
 });

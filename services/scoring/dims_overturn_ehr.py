@@ -167,8 +167,8 @@ def fetch_ehr_bulk(name: str, url: Optional[str], cache_dir: str = "/tmp/hf-cach
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=30) as resp:  # noqa: S310
         body = resp.read()
-    text = body.decode("utf-8-sig")
-    with io.open(path, "w", encoding="utf-8") as f:
+    text = body.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+    with io.open(path, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
     return text
 

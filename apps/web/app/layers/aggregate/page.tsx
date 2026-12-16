@@ -18,6 +18,7 @@ import { ESTONIA_BBOX } from "../../../lib/heatmap";
 import {
   LAYERS,
   bonusSpecFor,
+  cleanRaster,
   fetchLayerPoints,
   type BBoxLike,
   type LayerId,
@@ -25,8 +26,15 @@ import {
   type LayerProvenance,
 } from "../../../lib/layers";
 import {
+  STANDARD_UNKNOWN,
+  standardFromWalkRaster,
+  type StandardRaster,
+} from "../../../lib/standardRaster";
+import {
   buildStandardRasters,
+  explainAggregateCell,
   recombineCached,
+  type BuiltRaster,
 } from "../../../lib/aggregateBuild";
 import {
   COMBINE_MODES,
@@ -39,6 +47,7 @@ import {
   type CombineMode,
 } from "../../../lib/aggregateRaster";
 import {
+  AGGREGATE_PRESETS,
   CATEGORIES,
   CATEGORY_LABEL,
   DEFAULT_CATEGORY_MULTIPLIERS,
@@ -47,6 +56,7 @@ import {
   STORE_KEY,
   WEIGHT_MAX,
   WEIGHT_STEP,
+  applyPreset,
   cleanFactorMap,
   effectiveWeight,
   parseStoredAggregate,
@@ -56,12 +66,55 @@ import {
 import { waterMaskFor } from "../../../lib/waterMask";
 
 const ESTONIA_CENTER: [number, number] = [25.0, 58.75];
+const ESTONIA_ZOOM = 7;
+const MAX_FETCH_CONCURRENCY = 12;
 
-/** Layers whose fetch returned usable scored coverage. */
+const FOCUS_PRESETS: readonly {
+  label: string;
+  center: [number, number];
+  zoom: number;
+}[] = [
+  { label: "Tallinn", center: [24.7536, 59.437], zoom: 11.2 },
+  { label: "Kesklinn / Kalamaja", center: [24.745, 59.438], zoom: 13 },
+  { label: "Kogu Eesti", center: ESTONIA_CENTER, zoom: ESTONIA_ZOOM },
+];
+
+/** Parse optional deep-link camera (?c=lon,lat,z); falls back to Estonia. */
+function initialCamera(): {
+  center: [number, number];
+  zoom: number;
+  fromUrl: boolean;
+} {
+  if (typeof window === "undefined") {
+    return { center: ESTONIA_CENTER, zoom: ESTONIA_ZOOM, fromUrl: false };
+  }
+  const parts = new URLSearchParams(window.location.search)
+    .get("c")
+    ?.split(",")
+    .map(Number);
+  if (!parts || parts.length !== 3 || !parts.every(Number.isFinite)) {
+    return { center: ESTONIA_CENTER, zoom: ESTONIA_ZOOM, fromUrl: false };
+  }
+  const [lon, lat, zoom] = parts;
+  if (
+    lon < -180 ||
+    lon > 180 ||
+    lat < -90 ||
+    lat > 90 ||
+    zoom < 0 ||
+    zoom > 22
+  ) {
+    return { center: ESTONIA_CENTER, zoom: ESTONIA_ZOOM, fromUrl: false };
+  }
+  return { center: [lon, lat], zoom, fromUrl: true };
+}
+
+/** Layers whose fetch returned usable scored coverage (points or window raster). */
 interface LayerFeed {
   id: LayerId;
   title: string;
-  points: LayerPoint[];
+  points?: LayerPoint[];
+  raster?: StandardRaster;
 }
 
 /** Provenance values that carry real reads (demo = fallback, excluded). */
@@ -131,12 +184,13 @@ function loadStored(): {
     // caller falls back to shipped defaults. The legacy hf-aggregate-v1
     // key is deliberately never read: it has no category multipliers.
     // Extra fields (prev, expanded) are optional: old blobs load fine.
-    const parsed = parseStoredAggregate(JSON.parse(raw));
+    const json: unknown = JSON.parse(raw);
+    const parsed = parseStoredAggregate(json);
     if (!parsed) return null;
     const mode: CombineMode = COMBINE_MODES.includes(parsed.mode as CombineMode)
       ? (parsed.mode as CombineMode)
       : "average";
-    const body = JSON.parse(raw) as {
+    const body = json as {
       prev?: { weights?: unknown; multipliers?: unknown };
       expanded?: unknown;
     };
@@ -168,6 +222,7 @@ export default function AggregatePage() {
     ...DEFAULT_CATEGORY_MULTIPLIERS,
   });
   const [mode, setMode] = useState<CombineMode>("average");
+  const [activePreset, setActivePreset] = useState<string | null>(null);
   // Expanded categories (collapsed by default) + last-nonzero stash
   // for the checkmark toggles (#825). The stash persists so re-check
   // restores the pre-uncheck value even across reloads.
@@ -178,10 +233,14 @@ export default function AggregatePage() {
   }>({ weights: {}, multipliers: {} });
 
   const mapDiv = useRef<HTMLDivElement>(null);
+  const mapRef = useRef<import("maplibre-gl").Map | null>(null);
   const tipRef = useRef<HTMLDivElement>(null);
   const layerRef = useRef<ValueHeatLayer | null>(null);
   const fieldRef = useRef<AggregateField | null>(null);
   const maskRef = useRef<Uint8Array | null>(null);
+  const builtRef = useRef<BuiltRaster[]>([]);
+  const titlesRef = useRef<Record<string, string>>({});
+  const hydratedRef = useRef(false);
   const requestRef = useRef(0);
 
   // Restore persisted weights + multipliers + mode once (client only).
@@ -200,10 +259,17 @@ export default function AggregatePage() {
       for (const c of stored.expanded) open[c] = true;
       setExpanded(open);
     }
+    return () => {
+      hydratedRef.current = false;
+    };
   }, []);
 
-  // Persist on every change (cheap: one small JSON blob).
+  // Persist on every change after initial hydration (cheap: one small JSON blob).
   useEffect(() => {
+    if (!hydratedRef.current) {
+      hydratedRef.current = true;
+      return;
+    }
     try {
       window.localStorage.setItem(
         STORE_KEY,
@@ -220,9 +286,11 @@ export default function AggregatePage() {
     }
   }, [weights, multipliers, mode, expanded]);
 
-  // Fetch every layer's points for the settled view. Pins layers are
+  // Fetch every layer's points (or prebuilt window raster fallback) for
+  // the settled view with bounded concurrency. Pins layers are
   // markers-only by decision (no scored field) and are skipped before
-  // any fetch; demo/empty fetches are excluded after (nodata honesty).
+  // any fetch; demo/empty fetches with no window raster are excluded
+  // after (nodata honesty).
   useEffect(() => {
     let cancelled = false;
     const id = ++requestRef.current;
@@ -234,42 +302,81 @@ export default function AggregatePage() {
         return false;
       }
     });
+    const fetchGrid = aggregateGridFor(view);
     setTotalCount(eligible.length);
     setLoadedCount(0);
     setBuilding(true);
     let done = 0;
+    let nextIdx = 0;
     type FetchOutcome = { feed: LayerFeed } | { excluded: string } | null;
-    void Promise.all<FetchOutcome>(
-      eligible.map(async (l): Promise<FetchOutcome> => {
-        try {
-          const res = await fetchLayerPoints(l.id, view);
-          if (!fresh()) return null;
-          done += 1;
-          setLoadedCount(done);
-          if (!isUsableProvenance(res.provenance) || res.points.length === 0) {
-            return { excluded: l.title };
-          }
+    const results: FetchOutcome[] = new Array(eligible.length).fill(null);
+
+    const fetchOne = async (
+      l: (typeof eligible)[number],
+    ): Promise<FetchOutcome> => {
+      try {
+        const res = await fetchLayerPoints(l.id, view);
+        if (!fresh()) return null;
+        if (isUsableProvenance(res.provenance) && res.points.length > 0) {
           return { feed: { id: l.id, title: l.title, points: res.points } };
-        } catch {
-          if (!fresh()) return null;
-          done += 1;
-          setLoadedCount(done);
-          return { excluded: l.title };
         }
-      }),
-    ).then((results) => {
-      if (!fresh()) return;
-      const ok: LayerFeed[] = [];
-      const out: string[] = [];
-      for (const r of results) {
-        if (!r) continue;
-        if ("feed" in r) ok.push(r.feed);
-        else out.push(r.excluded);
+      } catch {
+        if (!fresh()) return null;
       }
-      setFeeds(ok);
-      setExcluded(out);
-      setBuilding(false);
-    });
+      try {
+        const q = new URLSearchParams({
+          minlon: String(fetchGrid.bbox.minlon),
+          minlat: String(fetchGrid.bbox.minlat),
+          maxlon: String(fetchGrid.bbox.maxlon),
+          maxlat: String(fetchGrid.bbox.maxlat),
+          cols: String(fetchGrid.cols),
+          rows: String(fetchGrid.rows),
+        });
+        const winRes = await fetch(
+          `/api/layers/${encodeURIComponent(l.id)}/window?${q}`,
+        );
+        if (!fresh()) return null;
+        if (winRes.ok) {
+          const doc = cleanRaster(await winRes.json());
+          const raster = doc ? standardFromWalkRaster(doc) : null;
+          if (raster && raster.bytes.some((b) => b !== STANDARD_UNKNOWN)) {
+            return { feed: { id: l.id, title: l.title, raster } };
+          }
+        }
+      } catch {
+        if (!fresh()) return null;
+      }
+      return { excluded: l.title };
+    };
+
+    const worker = async () => {
+      while (fresh()) {
+        const idx = nextIdx++;
+        if (idx >= eligible.length) return;
+        const outcome = await fetchOne(eligible[idx]);
+        if (!fresh()) return;
+        results[idx] = outcome;
+        done += 1;
+        setLoadedCount(done);
+      }
+    };
+
+    const poolSize = Math.min(MAX_FETCH_CONCURRENCY, eligible.length);
+    void Promise.all(Array.from({ length: poolSize }, () => worker())).then(
+      () => {
+        if (!fresh()) return;
+        const ok: LayerFeed[] = [];
+        const out: string[] = [];
+        for (const r of results) {
+          if (!r) continue;
+          if ("feed" in r) ok.push(r.feed);
+          else out.push(r.excluded);
+        }
+        setFeeds(ok);
+        setExcluded(out);
+        setBuilding(false);
+      },
+    );
     return () => {
       cancelled = true;
     };
@@ -285,6 +392,14 @@ export default function AggregatePage() {
   // same builders and combineStandardRasters run, only less often.
   const grid = useMemo(() => aggregateGridFor(view), [view]);
   const built = useMemo(() => buildStandardRasters(feeds, grid), [feeds, grid]);
+  const titles = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const l of LAYERS) map[l.id] = l.title;
+    for (const f of feeds) map[f.id] = f.title;
+    return map;
+  }, [feeds]);
+  builtRef.current = built;
+  titlesRef.current = titles;
   const deferred = useDeferredValue({ weights, multipliers, mode });
   const aggregate = useMemo<AggregateField | null>(
     () =>
@@ -337,18 +452,20 @@ export default function AggregatePage() {
     let cancelled = false;
     let map: { remove: () => void } | null = null;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    const cam = initialCamera();
     (async () => {
       const maplibregl = (await import("maplibre-gl")) as typeof import("maplibre-gl");
       if (cancelled || !mapDiv.current) return;
       const mapObj = new maplibregl.Map({
         container: mapDiv.current,
         style: "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json",
-        center: ESTONIA_CENTER,
-        zoom: 7,
+        center: cam.center,
+        zoom: cam.zoom,
         // Compact attribution: the v4 <details> attribution would
         // otherwise spill over the weight list below the map.
         attributionControl: { compact: true },
       });
+      mapRef.current = mapObj;
       map = { remove: () => mapObj.remove() };
       const layer = new ValueHeatLayer("aggregate-heat");
       layerRef.current = layer;
@@ -369,6 +486,17 @@ export default function AggregatePage() {
           }
         } catch {
           mapObj.addLayer(layer as unknown as maplibregl.CustomLayerInterface);
+        }
+        // If opened via ?c=lon,lat,z deep-link, immediately sync view to
+        // the map's initial bounds instead of waiting for a move event.
+        if (cam.fromUrl) {
+          const vb = mapObj.getBounds();
+          setView({
+            minlon: vb.getWest(),
+            minlat: vb.getSouth(),
+            maxlon: vb.getEast(),
+            maxlat: vb.getNorth(),
+          });
         }
         // Paint the field computed before the map finished loading
         // (recalibrated like the live path: best visible = green,
@@ -396,14 +524,27 @@ export default function AggregatePage() {
             maxlon: vb.getEast(),
             maxlat: vb.getNorth(),
           });
+          try {
+            const c = mapObj.getCenter();
+            const z = mapObj.getZoom();
+            const url = new URL(window.location.href);
+            url.searchParams.set(
+              "c",
+              `${c.lng.toFixed(4)},${c.lat.toFixed(4)},${z.toFixed(2)}`,
+            );
+            window.history.replaceState(null, "", url.toString());
+          } catch {
+            // History API restricted: deep-link sync is best-effort.
+          }
         }, 600);
       };
       mapObj.on("moveend", schedule);
       mapObj.on("zoomend", schedule);
-      mapObj.getCanvas().addEventListener("mousemove", (e: MouseEvent) => {
+      const canvas = mapObj.getCanvas();
+      canvas.addEventListener("mousemove", (e: MouseEvent) => {
         const tip = tipRef.current;
         if (!tip) return;
-        const rect = mapObj.getCanvas().getBoundingClientRect();
+        const rect = canvas.getBoundingClientRect();
         const ll = mapObj.unproject([e.clientX - rect.left, e.clientY - rect.top]);
         const hit =
           fieldRef.current &&
@@ -415,16 +556,46 @@ export default function AggregatePage() {
         tip.style.display = "block";
         tip.style.left = `${e.clientX - rect.left + 12}px`;
         tip.style.top = `${e.clientY - rect.top + 12}px`;
-        tip.textContent = hit.water
-          ? "vesi"
-          : `koondskoor ${Math.round(hit.score)} · ${hit.known} kihti` +
-            (hit.spread >= 25 ? " · vastukäiv" : "");
+        if (hit.water) {
+          tip.textContent = "vesi";
+          return;
+        }
+        const lines: string[] = [
+          `koondskoor ${Math.round(hit.score)} · ${hit.known} kihti` +
+            (hit.spread >= 35 ? " · vastukäiv" : ""),
+        ];
+        const why = explainAggregateCell(
+          builtRef.current,
+          titlesRef.current,
+          weightsRef.current,
+          multipliersRef.current,
+          ll.lng,
+          ll.lat,
+          3,
+        );
+        if (why) {
+          if (why.strengths.length > 0) {
+            lines.push(
+              `+ ${why.strengths.map((s) => `${s.title} (${s.score})`).join(", ")}`,
+            );
+          }
+          if (why.weaknesses.length > 0) {
+            lines.push(
+              `− ${why.weaknesses.map((w) => `${w.title} (${w.score})`).join(", ")}`,
+            );
+          }
+        }
+        tip.textContent = lines.join("\n");
+      });
+      canvas.addEventListener("mouseleave", () => {
+        if (tipRef.current) tipRef.current.style.display = "none";
       });
     })();
     return () => {
       cancelled = true;
       if (timer) clearTimeout(timer);
       layerRef.current = null;
+      mapRef.current = null;
       try {
         map?.remove();
       } catch {
@@ -448,9 +619,23 @@ export default function AggregatePage() {
     setWeights({ ...DEFAULT_WEIGHTS });
     setMultipliers({ ...DEFAULT_CATEGORY_MULTIPLIERS });
     setMode("average");
+    setActivePreset(null);
     prevRef.current = { weights: {}, multipliers: {} };
     setExpanded({});
   };
+
+  const selectPreset = useCallback((presetId: string, label: string) => {
+    const applied = applyPreset(presetId);
+    if (!applied) return;
+    setWeights(applied.weights);
+    setMultipliers(applied.multipliers);
+    prevRef.current = { weights: {}, multipliers: {} };
+    setActivePreset(label);
+  }, []);
+
+  const focusMap = useCallback((center: [number, number], zoom: number) => {
+    mapRef.current?.flyTo({ center, zoom, duration: 500 });
+  }, []);
 
   // Quick trial toggles (#825): uncheck stashes the nonzero value and
   // sets 0; re-check restores the stash (or the shipped default).
@@ -464,6 +649,7 @@ export default function AggregatePage() {
     );
     if (next.stash !== undefined) prevRef.current.weights[id] = next.stash;
     setWeights((prev) => ({ ...prev, [id]: next.value }));
+    setActivePreset(null);
   }, []);
   const toggleCategory = useCallback((c: AggregateCategory) => {
     const next = toggleFactor(
@@ -474,12 +660,15 @@ export default function AggregatePage() {
     if (next.stash !== undefined)
       prevRef.current.multipliers[c] = next.stash;
     setMultipliers((prev) => ({ ...prev, [c]: next.value }));
+    setActivePreset(null);
   }, []);
   const setLayerWeight = useCallback((id: LayerId, value: number) => {
     setWeights((prev) => ({ ...prev, [id]: value }));
+    setActivePreset(null);
   }, []);
   const setCategoryMultiplier = useCallback((c: AggregateCategory, value: number) => {
     setMultipliers((prev) => ({ ...prev, [c]: value }));
+    setActivePreset(null);
   }, []);
   const toggleExpand = (c: AggregateCategory) =>
     setExpanded((prev) => ({ ...prev, [c]: !prev[c] }));
@@ -516,6 +705,38 @@ export default function AggregatePage() {
           : `${activeCount} kihti arvesse · ${excluded.length} andmeteta (välja jäetud) · ` +
             `ruudustik ${grid.cols}×${grid.rows}`}
       </p>
+      <fieldset style={{ marginBottom: 12 }}>
+        <legend>Profiilid</legend>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+          {AGGREGATE_PRESETS.map((preset) => {
+            const isActive = activePreset === preset.label;
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                title={preset.description}
+                aria-pressed={isActive}
+                onClick={() => selectPreset(preset.id, preset.label)}
+                style={{
+                  padding: "4px 10px",
+                  borderRadius: 4,
+                  border: isActive ? "2px solid #16a34a" : "1px solid #cbd5e1",
+                  background: isActive ? "#f0fdf4" : "#fff",
+                  fontWeight: isActive ? 600 : 400,
+                  cursor: "pointer",
+                }}
+              >
+                {preset.label}
+              </button>
+            );
+          })}
+          {activePreset && (
+            <span style={{ fontSize: 13, color: "#475569" }}>
+              Aktiivne: {activePreset}
+            </span>
+          )}
+        </div>
+      </fieldset>
       <fieldset>
         <legend>Kombineerimisviis</legend>
         {COMBINE_MODES.map((m) => (
@@ -530,6 +751,33 @@ export default function AggregatePage() {
           </label>
         ))}
       </fieldset>
+      <div
+        style={{
+          display: "flex",
+          flexWrap: "wrap",
+          gap: 8,
+          alignItems: "center",
+          margin: "12px 0 8px",
+        }}
+      >
+        <span style={{ fontSize: 13, color: "#475569" }}>Kiirvaade:</span>
+        {FOCUS_PRESETS.map((fp) => (
+          <button
+            key={fp.label}
+            type="button"
+            onClick={() => focusMap(fp.center, fp.zoom)}
+            style={{
+              padding: "4px 10px",
+              borderRadius: 4,
+              border: "1px solid #cbd5e1",
+              background: "#fff",
+              cursor: "pointer",
+            }}
+          >
+            {fp.label}
+          </button>
+        ))}
+      </div>
       <div style={{ position: "relative" }}>
         <div ref={mapDiv} style={{ width: "100%", height: 520 }} />
         <div
@@ -538,11 +786,14 @@ export default function AggregatePage() {
             display: "none",
             position: "absolute",
             pointerEvents: "none",
-            background: "rgba(0,0,0,0.8)",
+            background: "rgba(0,0,0,0.85)",
             color: "#fff",
-            padding: "2px 6px",
+            padding: "4px 8px",
             borderRadius: 4,
             fontSize: 12,
+            lineHeight: 1.35,
+            whiteSpace: "pre-line",
+            maxWidth: 360,
           }}
         />
       </div>

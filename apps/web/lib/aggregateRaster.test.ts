@@ -240,29 +240,34 @@ describe("agreement coloring", () => {
 });
 
 describe("contested-pull cap (#823)", () => {
-  it("even maximal spread keeps half the ramp color", () => {
-    expect(CONTEST_MAX_PULL).toBe(0.5);
-    // Endpoints pulled halfway to orange: exact pins of the cap.
-    expect(agreementColorFor(100, 1000)).toEqual([133.5, 160.5, 42.5]);
-    expect(agreementColorFor(0, 1000)).toEqual([232.5, 98, 24.5]);
+  it("even maximal spread keeps most of the ramp color", () => {
+    expect(CONTEST_MAX_PULL).toBe(0.28);
+    expect(CONTEST_SPREAD).toBe(35);
+    // Endpoints pulled 28% toward orange: exact pins of the cap.
+    const high = agreementColorFor(100, 1000);
+    expect(high[0]).toBeCloseTo(22 + (245 - 22) * 0.28, 6);
+    expect(high[1]).toBeCloseTo(163 + (158 - 163) * 0.28, 6);
+    expect(high[2]).toBeCloseTo(74 + (11 - 74) * 0.28, 6);
+    const low = agreementColorFor(0, 1000);
+    expect(low[0]).toBeCloseTo(220 + (245 - 220) * 0.28, 6);
+    expect(low[1]).toBeCloseTo(38 + (158 - 38) * 0.28, 6);
+    expect(low[2]).toBeCloseTo(38 + (11 - 38) * 0.28, 6);
   });
 
-  it("spreads below the cap interpolate exactly as before", () => {
-    // spread 12.5 hits t = 0.5 without the cap, so it must paint
-    // identically to a fully contested cell (both at the cap).
-    expect(agreementColorFor(100, 12.5)).toEqual(agreementColorFor(100, 40));
-    expect(agreementColorFor(0, 12.5)).toEqual(agreementColorFor(0, 40));
+  it("spreads at or above CONTEST_SPREAD * CONTEST_MAX_PULL hit the cap", () => {
+    const capSpread = CONTEST_SPREAD * CONTEST_MAX_PULL; // 9.8
+    expect(agreementColorFor(100, capSpread)).toEqual(agreementColorFor(100, 40));
+    expect(agreementColorFor(0, capSpread)).toEqual(agreementColorFor(0, 40));
+    // Below the cap, higher spread pulls monotonically closer to orange.
+    const lowSpread = agreementColorFor(100, 3);
+    const highSpread = agreementColorFor(100, 40);
+    expect(highSpread[0]).toBeGreaterThan(lowSpread[0]);
   });
 
   it("Tallinn-viewport fixture still spans green->red at high spread", () => {
     // Measured on real served data 2026-09-26 (Tallinn bbox
     // 24.55/59.35-24.95/59.55, 115 feeds, default weights, average
-    // mode): scale min 42.27 / max 82.05, spread min 18.9 / p50 29.2 —
-    // every land cell sat at pull >= 0.75, so the uncapped ramp read
-    // 100% orange (0 red / 0 green of 23,965 land cells). With the cap
-    // the extremes must read clearly green/red while the middle keeps
-    // an orange tint. No network here: the fixture pins those measured
-    // extremes (best cell spread 23.49, worst cell spread 31.53).
+    // mode): scale min 42.27 / max 82.05, spread min 18.9 / p50 29.2.
     const scale: ViewportScale = { min: 42.27, max: 82.05 };
     const best = agreementColorFor(82.05, 23.49, scale);
     expect(best[1]).toBeGreaterThan(best[0]); // best visible: green
@@ -276,6 +281,60 @@ describe("contested-pull cap (#823)", () => {
       mid[2] - AGREE_ORANGE[2],
     );
     expect(dOrange).toBeLessThan(40);
+  });
+
+  it("Tallinn realistic distribution: outliers + bulk 55..68 + spread 19..35 has crisp green/red IQR contrast", () => {
+    // Realistic Tallinn viewport: 200 land cells with a few extreme
+    // outliers (12..20 and 88..95) plus 190 residential bulk cells in
+    // 55..68 and spreads across 19..35.
+    const n = 200;
+    const mean = new Float64Array(n);
+    const spread = new Float64Array(n);
+    // 5 low outliers, 190 bulk cells evenly spanning 55..68, 5 high outliers.
+    for (let i = 0; i < 5; i++) {
+      mean[i] = 15 + i;
+      spread[i] = 33 + (i % 3);
+    }
+    for (let i = 0; i < 190; i++) {
+      mean[5 + i] = 55 + (i / 189) * 13; // 55..68
+      spread[5 + i] = 19 + ((i * 7) % 17); // 19..35
+    }
+    for (let i = 0; i < 5; i++) {
+      mean[195 + i] = 88 + i * 1.5;
+      spread[195 + i] = 20 + (i % 4);
+    }
+
+    const scale = viewportScaleFor({ mean, spread });
+    expect(scale).not.toBeNull();
+    // p5/p95 rejects the 5-cell extreme tails on each side.
+    expect(scale!.min).toBeGreaterThan(54);
+    expect(scale!.max).toBeLessThan(69);
+    expect(scale!.spreadLow).toBeDefined();
+    expect(scale!.spreadHigh).toBeDefined();
+    expect(scale!.spreadHigh!).toBeGreaterThan(scale!.spreadLow!);
+
+    // Tails clamp cleanly to 0 and 100.
+    expect(recalibratedMean(15, scale)).toBe(0);
+    expect(recalibratedMean(94, scale)).toBe(100);
+
+    // Upper quartile (p75 of bulk ≈ 64.75) reads clearly green (g > r + 15).
+    const q3 = agreementColorFor(64.75, 29, scale);
+    expect(q3[1]).toBeGreaterThan(q3[0] + 15);
+
+    // Lower quartile (p25 of bulk ≈ 58.25) reads clearly red (r > g + 30).
+    const q1 = agreementColorFor(58.25, 29, scale);
+    expect(q1[0]).toBeGreaterThan(q1[1] + 30);
+
+    // High RGB color distance between Q1 and Q3 (no orange-wash monotony).
+    const iqrDist = Math.hypot(q3[0] - q1[0], q3[1] - q1[1], q3[2] - q1[2]);
+    expect(iqrDist).toBeGreaterThan(100);
+  });
+
+  it("viewportScaleFor keeps raw min/max for small synthetic grids (< 20 cells)", () => {
+    const mean = new Float64Array([10, 50, 52, 54, 56, 95]);
+    const spread = new Float64Array([5, 10, 15, 20, 25, 30]);
+    const s = viewportScaleFor({ mean, spread });
+    expect(s).toEqual({ min: 10, max: 95 });
   });
 });
 

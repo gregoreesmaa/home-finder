@@ -88,9 +88,9 @@ def test_adapters_package_exports():
 
 
 def test_chrome_extra_args_drops_sandbox_only_as_root(monkeypatch):
-    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(os, "geteuid", lambda: 0, raising=False)
     assert adapters.chrome_extra_args() == ["--no-sandbox"]
-    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(os, "geteuid", lambda: 1000, raising=False)
     assert adapters.chrome_extra_args() == []
 
 

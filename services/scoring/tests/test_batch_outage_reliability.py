@@ -170,7 +170,8 @@ def test_reliability_empty_log_serves_empty_table():
 def test_build_reliability_cli(tmp_path):
     log = str(tmp_path / "observations.jsonl")
     out = str(tmp_path / "reliability.json")
-    append_observation(log, _obs(NOW, tallinn_fc=1, tallinn_fcc=5))
+    recent = datetime.now(tz=timezone.utc)
+    append_observation(log, _obs(recent, tallinn_fc=1, tallinn_fcc=5))
     rc = main(["--build-reliability", "--log", log, "--out", out])
     assert rc == 0
     with open(out, encoding="utf-8") as fh:

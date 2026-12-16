@@ -362,14 +362,6 @@ export async function GET(
       ageMs: Date.now() - SNAPSHOT_AS_OF_MS,
       distance,
     });
-  }  if (isStatelandLayerId(def.id)) {
-    const { distance } = await loadLayerRaster(def.id);
-    return NextResponse.json({
-      points: [],
-      provenance: "snapshot",
-      ageMs: Date.now() - SNAPSHOT_AS_OF_MS,
-      distance,
-    });
   }
   // SOIL-HOOK (#617): soil is polygons-only (zero points, zero raster
   // — the /soil/areas viewport proxy carries the data). Answer
