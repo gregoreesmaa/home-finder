@@ -514,15 +514,69 @@ def _poly_dist_m(lat, lon, poly):
     return best
 
 
+_GRID_CELL_LAT = 0.002   # ~222 m
+_GRID_CELL_LON = 0.004   # ~216-240 m at 57..61 N
+_GRID_SAFE_M = 200.0     # strictly < min(cell_lat_m, cell_lon_m)
+_GRID_CACHE: Tuple[Optional[tuple], Optional[dict]] = (None, None)
+
+
+def _build_segment_grid(index):
+    """Precomputed segment spatial grid for fast exact corridor_of."""
+    grid = {}
+    rad = math.radians
+    cos = math.cos
+    floor = math.floor
+    inv_lat = 1.0 / _GRID_CELL_LAT
+    inv_lon = 1.0 / _GRID_CELL_LON
+    for cidx, (name, poly, _bbox, _label) in enumerate(index):
+        for i in range(len(poly) - 1):
+            lon0, lat0 = poly[i]
+            lon1, lat1 = poly[i + 1]
+            ax = rad(lon0)
+            ay = rad(lat0)
+            bx = rad(lon1)
+            by = rad(lat1)
+            mx = cos((ay + by) * 0.5)
+            dx = (bx - ax) * mx
+            dy = by - ay
+            seg2 = dx * dx + dy * dy
+            inv_seg2 = 1.0 / seg2 if seg2 > 0.0 else 0.0
+            seg = (ax, ay, mx, dx, dy, inv_seg2, cidx, name)
+            x0 = floor((lon0 if lon0 < lon1 else lon1) * inv_lon)
+            x1 = floor((lon0 if lon0 > lon1 else lon1) * inv_lon)
+            y0 = floor((lat0 if lat0 < lat1 else lat1) * inv_lat)
+            y1 = floor((lat0 if lat0 > lat1 else lat1) * inv_lat)
+            for gx in range(x0, x1 + 1):
+                for gy in range(y0, y1 + 1):
+                    cell = grid.get((gx, gy))
+                    if cell is None:
+                        grid[(gx, gy)] = [seg]
+                    else:
+                        cell.append(seg)
+    return grid
+
+
+def _get_segment_grid(index):
+    global _GRID_CACHE
+    cached_idx, cached_grid = _GRID_CACHE
+    if cached_idx is index and cached_grid is not None:
+        return cached_grid
+    grid = _build_segment_grid(index)
+    _GRID_CACHE = (index, grid)
+    return grid
+
+
 def corridor_of(lat, lon, corridors=None):
     """Nearest corridor within CORRIDOR_WINDOW_M (None when off). Pure.
 
     corridors = ((name, polyline, label), ...) or a prebuilt
-    build_corridor_index(); None means CORRIDORS. Per-corridor bbox
-    prefilter (window-expanded, precomputed) keeps the 196-shape web
-    cheap: only nearby polylines pay the per-leg distance.
+    build_corridor_index(); None means CORRIDORS. Uses a cached segment
+    spatial grid (exact, zero approximation) so the 196-shape web runs
+    in microseconds per query instead of scanning ~35k segments.
     """
     index = _as_index(corridors)
+    if not index:
+        return None
     try:
         lat = float(lat)
         lon = float(lon)
@@ -532,24 +586,69 @@ def corridor_of(lat, lon, corridors=None):
         return None
     if not (math.isfinite(lat) and math.isfinite(lon)):
         return None
-    pad_lat = CORRIDOR_WINDOW_M / 111320.0
-    pad_lon = CORRIDOR_WINDOW_M / (111320.0 * max(math.cos(
-        math.radians(lat)), 0.2))
-    best = None
-    for name, poly, bbox, _label in index:
-        x0, y0, x1, y1 = bbox
-        if lon < x0 - pad_lon or lon > x1 + pad_lon:
-            continue
-        if lat < y0 - pad_lat or lat > y1 + pad_lat:
-            continue
-        d = _poly_dist_m(lat, lon, poly)
-        if d is None:
-            continue
-        if best is None or d < best[0]:
-            best = (d, name)
-    if best is None or best[0] > CORRIDOR_WINDOW_M:
-        return None
-    return best[1]
+    grid = _get_segment_grid(index)
+    cx = math.floor(lon / _GRID_CELL_LON)
+    cy = math.floor(lat / _GRID_CELL_LAT)
+    lam = math.radians(lon)
+    phi = math.radians(lat)
+    max_r = CORRIDOR_WINDOW_M / 6371000.0
+    best_d2 = max_r * max_r
+    best_cidx = len(index)
+    best_name = None
+    # Pass 1: 3x3 cells (~216m+ radius). Any hit <= 200m is globally optimal.
+    for gx in (cx - 1, cx, cx + 1):
+        for gy in (cy - 1, cy, cy + 1):
+            segs = grid.get((gx, gy))
+            if not segs:
+                continue
+            for ax, ay, mx, dx, dy, inv_seg2, cidx, name in segs:
+                px = (lam - ax) * mx
+                py = phi - ay
+                t = (px * dx + py * dy) * inv_seg2
+                if t <= 0.0:
+                    d2 = px * px + py * py
+                elif t >= 1.0:
+                    ex = px - dx
+                    ey = py - dy
+                    d2 = ex * ex + ey * ey
+                else:
+                    ex = px - dx * t
+                    ey = py - dy * t
+                    d2 = ex * ex + ey * ey
+                if d2 < best_d2 or (d2 == best_d2 and cidx < best_cidx):
+                    best_d2 = d2
+                    best_cidx = cidx
+                    best_name = name
+    safe_r = _GRID_SAFE_M / 6371000.0
+    if best_name is not None and best_d2 <= safe_r * safe_r:
+        return best_name
+    # Pass 2: outer ring covering up to CORRIDOR_WINDOW_M (~645m+ radius).
+    for gx in range(cx - 3, cx + 4):
+        for gy in range(cy - 3, cy + 4):
+            if cx - 1 <= gx <= cx + 1 and cy - 1 <= gy <= cy + 1:
+                continue
+            segs = grid.get((gx, gy))
+            if not segs:
+                continue
+            for ax, ay, mx, dx, dy, inv_seg2, cidx, name in segs:
+                px = (lam - ax) * mx
+                py = phi - ay
+                t = (px * dx + py * dy) * inv_seg2
+                if t <= 0.0:
+                    d2 = px * px + py * py
+                elif t >= 1.0:
+                    ex = px - dx
+                    ey = py - dy
+                    d2 = ex * ex + ey * ey
+                else:
+                    ex = px - dx * t
+                    ey = py - dy * t
+                    d2 = ex * ex + ey * ey
+                if d2 < best_d2 or (d2 == best_d2 and cidx < best_cidx):
+                    best_d2 = d2
+                    best_cidx = cidx
+                    best_name = name
+    return best_name
 
 
 def corridor_midpoint(name, corridors=None):
