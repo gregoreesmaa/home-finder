@@ -5,8 +5,9 @@
 # instead of piling up and starving the machine (seen 2026-09-19: 5
 # overlapping builds, load 5+, ssh refused).
 # Raw retention: NEVER delete per operator decision 2026-09-19 (was yearly, was 7 d). The pole only gathers; cache grows unboundedly.
-# NOTE: build cost scales with cache size; if builds stop completing
-# inside 24 h, the sampler needs a --since-days window (tracked issue).
+# Build window: --since-days 7 bounds RAM/CPU on the 1 GB Pi (streaming
+# per-vehicle tracking + 7-day rolling window covers weekday + weekend
+# patterns without OOMing on multi-month raw caches).
 POLE="$HOME/hf-pole"
 LOG="$POLE/logs/delay-build.log"
 (
@@ -15,6 +16,6 @@ LOG="$POLE/logs/delay-build.log"
     exit 0
   }
   cd "$POLE/harvesters" && PYTHONPATH="$POLE/dims" "$POLE/venv/bin/python" \
-    batch_delay_sampler.py --build --cache-dir "$POLE/cache/delay" --snap "$POLE/built" \
+    batch_delay_sampler.py --build --since-days 7 --cache-dir "$POLE/cache/delay" --snap "$POLE/built" \
     --vintage "$POLE/state/tallinn-gtfs-2026-09-11.zip" >>"$LOG" 2>&1
 ) 9>"$POLE/state/delay-build.lock"

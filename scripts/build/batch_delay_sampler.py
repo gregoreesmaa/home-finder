@@ -30,8 +30,10 @@ Usage:
 """
 
 import argparse
+import array
 import glob
 import json
+import math
 import os
 import sys
 import time
@@ -43,20 +45,24 @@ from dims_p4_gtfsstops import read_gtfs_tables  # noqa: E402
 from dims_p4_typical_delay import (  # noqa: E402
     CORRIDORS,
     MAP_BANDS,
+    TABLE_MIN_SAMPLES,
+    TRACK_MAX_DT_S,
+    TRACK_MAX_KMH,
+    TRACK_MIN_DT_S,
+    TRACK_MIN_KMH,
     WORST_BAND,
+    _haversine_m,
+    _median,
     build_corridor_index,
-    build_delay_table,
     corridor_midpoint,
     corridor_of,
-    coverage_report,
     fetch_gps_snapshot,
+    hour_band,
     load_shape_corridors,
-    muu_baselines,
     parse_gps_txt,
     strip_ribbon,
     table_to_pois,
     tallinn_hour,
-    track_segments,
 )
 
 SNAP_PREFIX = "gps-"
@@ -95,23 +101,79 @@ def pull(cache_dir):
     return dest
 
 
-def _fixes_from_cache(cache_dir):
-    """Cached snapshots -> timestamped road-vehicle fixes."""
-    fixes = []
-    for path in sorted(glob.glob(os.path.join(cache_dir,
-                                               SNAP_PREFIX + "*" +
-                                               SNAP_SUFFIX))):
+def _cache_files(cache_dir, since_days=None):
+    """Sorted [(stamp, path)] for cached snapshots, optionally windowed.
+
+    When ``since_days`` is positive, keeps only snapshots within
+    ``since_days`` days of the newest cached snapshot (anchored to the
+    cache's own latest stamp rather than wall clock, so builds stay
+    deterministic and survive brief upstream pull outages).
+    """
+    stamped = []
+    for path in glob.glob(os.path.join(cache_dir,
+                                       SNAP_PREFIX + "*" + SNAP_SUFFIX)):
         try:
             stamp = int(os.path.basename(path)[len(SNAP_PREFIX):-len(
                 SNAP_SUFFIX)])
         except ValueError:
             stamp = int(os.path.getmtime(path))
+        stamped.append((stamp, path))
+    stamped.sort()
+    if stamped and since_days is not None and since_days > 0:
+        cutoff = stamped[-1][0] - since_days * 86400.0
+        stamped = [(s, p) for s, p in stamped if s >= cutoff]
+    return stamped
+
+
+def _stream_buckets(cache_dir, index, since_days=None):
+    """Stream cached snapshots -> (buckets, n_fixes, n_segments).
+
+    Keeps only the previous fix per vehicle (~500 active buses) and
+    compact float32 speed arrays per (corridor, hour_band) instead of
+    materialising millions of fix/segment dicts in RAM (prevents OOM on
+    1 GB Raspberry Pi poles as raw cache grows unboundedly).
+    """
+    prev = {}
+    buckets = {}
+    n_fixes = 0
+    n_segments = 0
+    for stamp, path in _cache_files(cache_dir, since_days=since_days):
+        t1 = float(stamp)
         for rec in parse_gps_txt(path):
             if rec.get("vtype") not in (1, 2, 7):
                 continue  # trams run on rails, not in jams
-            fixes.append({"vehicle": rec["vehicle"], "t": float(stamp),
-                          "lat": rec["lat"], "lon": rec["lon"]})
-    return fixes
+            n_fixes += 1
+            v = rec.get("vehicle")
+            if not v or not isinstance(v, str):
+                continue
+            la1, lo1 = rec["lat"], rec["lon"]
+            if not (math.isfinite(la1) and math.isfinite(lo1)):
+                continue
+            p = prev.get(v)
+            prev[v] = (t1, la1, lo1)
+            if p is None:
+                continue
+            t0, la0, lo0 = p
+            dt = t1 - t0
+            if not (TRACK_MIN_DT_S <= dt <= TRACK_MAX_DT_S):
+                continue
+            dist = _haversine_m((la0, lo0), la1, lo1)
+            kmh = dist / dt * 3.6
+            if not (TRACK_MIN_KMH <= kmh <= TRACK_MAX_KMH):
+                continue
+            mlat, mlon = (la0 + la1) / 2.0, (lo0 + lo1) / 2.0
+            corridor = corridor_of(mlat, mlon, index)
+            if not corridor:
+                continue
+            hour = tallinn_hour((t0 + t1) / 2.0)
+            key = (corridor, hour_band(hour))
+            arr = buckets.get(key)
+            if arr is None:
+                arr = array.array("f")
+                buckets[key] = arr
+            arr.append(kmh)
+            n_segments += 1
+    return buckets, n_fixes, n_segments
 
 
 def _gtfs_validation(snap, vintage, corridors):
@@ -150,38 +212,52 @@ def _poly_bbox(poly):
     return [min(lons), min(lats), max(lons), max(lats)]
 
 
-def build(cache_dir, snap, vintage=None, thin_reason=None):
+def build(cache_dir, snap, vintage=None, thin_reason=None, since_days=None):
     """Samples -> corridor x hour table + map sidecar.
 
     thin_reason is the operator-writable slot for the coverage
     block: pass --thin-reason on the CLI (documented reason only,
     e.g. night buses skip a corridor) and it lands verbatim in
     coverage.thin_reason. None = undocumented gap, investigate.
+    since_days bounds the build window to the latest N days of cached
+    snapshots (None = all cached snapshots).
     """
     corridors = _resolve_corridors(snap, vintage)
     # One prebuilt bbox index for the whole build: corridor_of scans
     # bboxes per query, and recomputing them per query stalled the
     # 196-shape web (~1 s/stop in validation).
     index = build_corridor_index(corridors)
-    fixes = _fixes_from_cache(cache_dir)
-    # Host-local hours: cron hosts run TZ=Europe/Tallinn (host
-    # requirement -- hour bands are Tallinn wall-clock).
-    segments = track_segments(fixes, hour_of=tallinn_hour,
-                              corridors=index)
-    table = build_delay_table(segments)
+    # Stream snapshots in chronological order with host-local Tallinn
+    # hours (cron hosts run TZ=Europe/Tallinn).
+    buckets, n_fixes, n_segments = _stream_buckets(
+        cache_dir, index, since_days=since_days)
+    medians = {k: _median(sorted(v)) for k, v in buckets.items()
+               if len(v) >= TABLE_MIN_SAMPLES}
+    baselines = {c: {"median": med, "n": len(buckets[(c, "muu")])}
+                 for (c, band), med in medians.items() if band == "muu"}
+    table = {}
+    for (c, band), med in medians.items():
+        if band == "muu" or c not in baselines or med <= 0:
+            continue
+        free_speed = baselines[c]["median"]
+        table[(c, band)] = {
+            "median_speed": med,
+            "free_speed": free_speed,
+            "factor": max(1.0, free_speed / med),
+            "n": len(buckets[(c, band)]),
+        }
     # #666 coverage: per-(corridor, band) tracked-segment counts ride
     # the sidecar (JSON-safe) so thin cells are auditable downstream.
-    # thin_reason is operator-writable via --thin-reason (None =
-    # undocumented gap, investigate); the cron operator stamps the
-    # reason when the gap is understood (pole README / run log).
-    _cov = coverage_report(segments, index, thin_reason=thin_reason)
+    names = [name for name, _poly, _bbox, _label in index]
+    cov_n = {(c, b): len(buckets.get((c, b), ()))
+             for c in names for b in MAP_BANDS}
+    cov_thin = sorted(k for k, v in cov_n.items() if v < TABLE_MIN_SAMPLES)
     coverage = {
-        "n": [{"corridor": c, "hour_band": b, "n": _cov["n"][(c, b)]}
-              for (c, b) in sorted(_cov["n"])],
-        "thin": [{"corridor": c, "hour_band": b} for (c, b) in _cov["thin"]],
-        "thin_reason": _cov["thin_reason"],
+        "n": [{"corridor": c, "hour_band": b, "n": cov_n[(c, b)]}
+              for (c, b) in sorted(cov_n)],
+        "thin": [{"corridor": c, "hour_band": b} for (c, b) in cov_thin],
+        "thin_reason": thin_reason,
     }
-    baselines = muu_baselines(segments)
     validation = _gtfs_validation(snap, vintage, index)
     by_corridor = {}
     for (c, band), cell in table.items():
@@ -222,7 +298,7 @@ def build(cache_dir, snap, vintage=None, thin_reason=None):
            "coverage": coverage,
            "pois": table_to_pois(table, index),
            "areas": areas,
-           "stats": {"fixes": len(fixes), "segments": len(segments),
+           "stats": {"fixes": n_fixes, "segments": n_segments,
                      "cells": len(table),
                      "corridors": len(corridors),
                      "attribution": ("Tallinna Linnavalitsus GPS "
@@ -233,7 +309,7 @@ def build(cache_dir, snap, vintage=None, thin_reason=None):
     with open(out, "w", encoding="utf-8") as f:
         json.dump(doc, f, ensure_ascii=False)
     print("fixes=%d segments=%d cells=%d -> %s"
-          % (len(fixes), len(segments), len(table), out), flush=True)
+          % (n_fixes, n_segments, len(table), out), flush=True)
     return doc
 
 
@@ -247,6 +323,9 @@ def main(argv=None):
     ap.add_argument("--thin-reason", default=None,
                     help="operator-stamped reason for thin coverage cells "
                          "(lands in coverage.thin_reason)")
+    ap.add_argument("--since-days", type=float, default=None,
+                    help="only include cached snapshots within N days of "
+                         "the newest snapshot (bounds build RAM/CPU)")
     args = ap.parse_args(argv)
     if args.pull:
         pull(args.cache_dir)
@@ -254,7 +333,7 @@ def main(argv=None):
         if not args.snap:
             ap.error("--snap is required for --build")
         build(args.cache_dir, args.snap, args.vintage,
-              thin_reason=args.thin_reason)
+              thin_reason=args.thin_reason, since_days=args.since_days)
     if not args.pull and not args.build:
         ap.error("nothing to do: pass --pull and/or --build")
     return 0

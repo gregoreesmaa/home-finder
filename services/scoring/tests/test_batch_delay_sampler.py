@@ -360,3 +360,41 @@ def test_main_thin_reason_flag_reaches_sidecar(tmp_path, monkeypatch):
     doc = json.loads(open(os.path.join(str(tmp_path / "s"), "delay",
                                        "delay-corridors.json")).read())
     assert doc["coverage"]["thin_reason"] == reason
+
+
+def test_build_since_days_windows_old_snapshots(tmp_path):
+    """--since-days drops snapshots older than N days before the newest."""
+    cache = str(tmp_path / "cache")
+    snap = str(tmp_path / "snap")
+    os.makedirs(cache)
+    old_day = time.mktime(time.strptime("2026-09-01", "%Y-%m-%d"))
+    new_day = time.mktime(time.strptime("2026-09-17", "%Y-%m-%d"))
+    _run(cache, old_day + 8 * 3600)
+    _run(cache, new_day + 8 * 3600)
+    _run(cache, new_day + 23 * 3600)
+    doc_all = build(cache, snap, vintage=None)
+    assert doc_all["stats"]["fixes"] == 75
+    doc_win = build(cache, snap, vintage=None, since_days=7)
+    assert doc_win["stats"]["fixes"] == 50
+    assert doc_win["stats"]["segments"] == 48
+    assert doc_win["stats"]["cells"] >= 1
+
+
+def test_main_since_days_flag(tmp_path, monkeypatch):
+    def _boom(*a, **k):
+        raise AssertionError("network used")
+
+    monkeypatch.setattr("urllib.request.urlopen", _boom)
+    cache = str(tmp_path / "c")
+    snap = str(tmp_path / "s")
+    os.makedirs(cache)
+    old_day = time.mktime(time.strptime("2026-09-01", "%Y-%m-%d"))
+    new_day = time.mktime(time.strptime("2026-09-17", "%Y-%m-%d"))
+    _run(cache, old_day + 8 * 3600)
+    _run(cache, new_day + 8 * 3600)
+    rc = main(["--build", "--since-days", "7",
+               "--cache-dir", cache, "--snap", snap])
+    assert rc == 0
+    doc = json.loads(open(os.path.join(snap, "delay",
+                                       "delay-corridors.json")).read())
+    assert doc["stats"]["fixes"] == 25
