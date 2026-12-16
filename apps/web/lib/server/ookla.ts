@@ -11,11 +11,13 @@
 // kernel — the kernel applies MIN_TESTS and the avg_d guard, so the
 // served set stays a faithful extract, never a pre-scored selection).
 
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { OOKLA_TAG_AVG_D, OOKLA_TAG_TESTS } from "../layers_p4_ookla";
 import type { BBoxLike, LayerPoint } from "../layers";
+import { snapshotDir } from "./snapshot";
 
 /** Extract filename (same name the scorer's operator step writes). */
 export const OOKLA_SNAPSHOT_NAME = "ookla-tallinn-2026Q1.json";
@@ -29,9 +31,18 @@ export function ooklaCacheDir(): string {
  * Extract file path. OOKLA_SNAPSHOT_PATH overrides the default for
  * operators who keep the quarterly pull outside /tmp (docker: mount
  * the cron cache here so the map serves measured tiles, not demo).
+ * When unset, checks `<snapshotDir>/ookla/ookla-tallinn-2026Q1.json`
+ * before falling back to `<tmpdir>/hf-ookla/ookla-tallinn-2026Q1.json`.
  */
 export function ooklaSnapshotPath(): string {
-  return process.env.OOKLA_SNAPSHOT_PATH ?? path.join(ooklaCacheDir(), OOKLA_SNAPSHOT_NAME);
+  if (process.env.OOKLA_SNAPSHOT_PATH) {
+    return process.env.OOKLA_SNAPSHOT_PATH;
+  }
+  const inSnapshot = path.join(snapshotDir(), "ookla", OOKLA_SNAPSHOT_NAME);
+  if (fsSync.existsSync(inSnapshot)) {
+    return inSnapshot;
+  }
+  return path.join(ooklaCacheDir(), OOKLA_SNAPSHOT_NAME);
 }
 
 export interface OoklaSnapshot {

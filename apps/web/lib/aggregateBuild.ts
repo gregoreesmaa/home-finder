@@ -38,6 +38,134 @@ export interface BuiltRaster {
   raster: StandardRaster;
 }
 
+function pointInRing(lon: number, lat: number, ring: [number, number][]): boolean {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const xi = ring[i][0];
+    const yi = ring[i][1];
+    const xj = ring[j][0];
+    const yj = ring[j][1];
+    if (yi > lat !== yj > lat && lon < ((xj - xi) * (lat - yi)) / (yj - yi) + xi) {
+      inside = !inside;
+    }
+  }
+  return inside;
+}
+
+/**
+ * Rasterize polygon rings (`[lon, lat]` pairs) with per-ring goodness scores
+ * onto `grid`. Each cell starts at `outsideScore` (clamped 0..100 or
+ * `STANDARD_UNKNOWN`), and cells inside a ring are combined via `Math.min`
+ * (hazards: noise, seveso, floodzone) or `Math.max` (positive zones: forest,
+ * commute sheds). Each ring's `[minlon, minlat, maxlon, maxlat]` bbox is
+ * pre-computed so grid cells outside the ring's bbox are skipped directly.
+ */
+export function rasterizePolygonAreas(
+  areas: Array<{ ring: [number, number][]; score: number }>,
+  grid: { cols: number; rows: number; bbox: BBoxLike },
+  outsideScore: number,
+  combine: "min" | "max" = "min",
+): StandardRaster {
+  const { cols, rows, bbox } = grid;
+  const n = Math.max(0, cols * rows);
+  const fillVal =
+    outsideScore === STANDARD_UNKNOWN || !Number.isFinite(outsideScore)
+      ? STANDARD_UNKNOWN
+      : Math.max(0, Math.min(100, Math.round(outsideScore)));
+  const bytes = new Uint8Array(n).fill(fillVal);
+
+  if (cols <= 0 || rows <= 0 || areas.length === 0) {
+    return { cols, rows, bbox: { ...bbox }, step_m: null, bytes };
+  }
+
+  const spanLon = bbox.maxlon - bbox.minlon;
+  const spanLat = bbox.maxlat - bbox.minlat;
+  if (!(spanLon > 0) || !(spanLat > 0)) {
+    return { cols, rows, bbox: { ...bbox }, step_m: null, bytes };
+  }
+
+  const invSpanLon = cols > 1 ? (cols - 1) / spanLon : 0;
+  const invSpanLat = rows > 1 ? (rows - 1) / spanLat : 0;
+  const stepLon = cols > 1 ? spanLon / (cols - 1) : 0;
+  const stepLat = rows > 1 ? spanLat / (rows - 1) : 0;
+  const midLon = (bbox.minlon + bbox.maxlon) / 2;
+  const midLat = (bbox.minlat + bbox.maxlat) / 2;
+
+  for (let a = 0; a < areas.length; a++) {
+    const area = areas[a];
+    if (!Number.isFinite(area.score)) continue;
+    const ring = area.ring;
+    if (!ring || ring.length < 3) continue;
+
+    let rMinLon = Infinity;
+    let rMinLat = Infinity;
+    let rMaxLon = -Infinity;
+    let rMaxLat = -Infinity;
+    let validRing = true;
+    for (let i = 0; i < ring.length; i++) {
+      const lon = ring[i][0];
+      const lat = ring[i][1];
+      if (!Number.isFinite(lon) || !Number.isFinite(lat)) {
+        validRing = false;
+        break;
+      }
+      if (lon < rMinLon) rMinLon = lon;
+      if (lon > rMaxLon) rMaxLon = lon;
+      if (lat < rMinLat) rMinLat = lat;
+      if (lat > rMaxLat) rMaxLat = lat;
+    }
+    if (!validRing) continue;
+    if (
+      rMaxLon < bbox.minlon ||
+      rMinLon > bbox.maxlon ||
+      rMaxLat < bbox.minlat ||
+      rMinLat > bbox.maxlat
+    ) {
+      continue;
+    }
+
+    const score = Math.max(0, Math.min(100, Math.round(area.score)));
+
+    const ix0 =
+      cols > 1 ? Math.max(0, Math.floor((rMinLon - bbox.minlon) * invSpanLon)) : 0;
+    const ix1 =
+      cols > 1
+        ? Math.min(cols - 1, Math.ceil((rMaxLon - bbox.minlon) * invSpanLon))
+        : 0;
+    const iy0 =
+      rows > 1 ? Math.max(0, Math.floor((rMinLat - bbox.minlat) * invSpanLat)) : 0;
+    const iy1 =
+      rows > 1
+        ? Math.min(rows - 1, Math.ceil((rMaxLat - bbox.minlat) * invSpanLat))
+        : 0;
+
+    for (let iy = iy0; iy <= iy1; iy++) {
+      const lat = rows > 1 ? bbox.minlat + iy * stepLat : midLat;
+      if (lat < rMinLat || lat > rMaxLat) continue;
+      const rowOffset = iy * cols;
+      for (let ix = ix0; ix <= ix1; ix++) {
+        const idx = rowOffset + ix;
+        const cur = bytes[idx];
+        if (cur !== STANDARD_UNKNOWN) {
+          if (combine === "min" ? cur <= score : cur >= score) continue;
+        }
+        const lon = cols > 1 ? bbox.minlon + ix * stepLon : midLon;
+        if (lon < rMinLon || lon > rMaxLon) continue;
+        if (pointInRing(lon, lat, ring)) {
+          bytes[idx] =
+            cur === STANDARD_UNKNOWN
+              ? score
+              : combine === "min"
+                ? Math.min(cur, score)
+                : Math.max(cur, score);
+        }
+      }
+    }
+  }
+
+  return { cols, rows, bbox: { ...bbox }, step_m: null, bytes };
+}
+
 /**
  * Nearest-neighbor resample of a standard raster onto `grid`, preserving
  * `STANDARD_UNKNOWN` (255) with strict nodata honesty — never interpolating

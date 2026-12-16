@@ -1,258 +1,1900 @@
 "use client";
 
-import { Suspense, useEffect, useMemo, useState } from "react";
+import {
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import Link from "next/link";
-import { useRouter, useSearchParams } from "next/navigation";
-import { SortBar } from "../components/SortBar";
-import { FilterBar } from "../components/FilterBar";
-import { TradeoffHint } from "../components/TradeoffHint";
-import { ListingCard } from "../components/ListingCard";
-import { ListingMap } from "../components/ListingMap";
-import { combinedScore, sortListings } from "../lib/sort";
-import { fetchListings, parseSortParam, type SortMode } from "../lib/listings";
+import "maplibre-gl/dist/maplibre-gl.css";
+import { ValueHeatLayer } from "../components/ValueHeatLayer";
 import {
-  applyFilters,
-  countiesIn,
-  parseFilterParams,
-  type Filters,
-} from "../lib/filters";
-import { MOCK_LISTINGS, type MockListing } from "../lib/mockListings";
+  LAYERS,
+  bonusSpecFor,
+  cleanRaster,
+  fetchLayerPoints,
+  type BBoxLike,
+  type LayerId,
+  type LayerPoint,
+  type LayerProvenance,
+} from "../lib/layers";
 import {
-  DEFAULT_BALANCE,
-  isDefaultWeights,
-  parseBalanceParam,
-  parseWeightsParam,
-  weightedLivability,
-  weightsToParam,
-  type Multipliers,
-} from "../lib/weights";
+  STANDARD_UNKNOWN,
+  standardFromWalkRaster,
+  type StandardRaster,
+} from "../lib/standardRaster";
 import {
-  parsePois,
-  poiBadge,
-  poiMinutes,
-  poisToParams,
-  type Poi,
-} from "../lib/poi";
-import { WeightsPanel } from "../components/WeightsPanel";
-import { PoiPanel } from "../components/PoiPanel";
+  buildStandardRasters,
+  rasterizePolygonAreas,
+  type BuiltRaster,
+} from "../lib/aggregateBuild";
+import {
+  aggregateGridFor,
+  aggregateToRgba,
+  viewportScaleFor,
+} from "../lib/aggregateRaster";
+import { waterMaskFor } from "../lib/waterMask";
+import {
+  DEFAULT_PILLAR_WEIGHTS,
+  DISCOVERY_LAYER_IDS,
+  DISCOVERY_PILLAR_DEFS,
+  DISCOVERY_PILLARS,
+  DISCOVERY_PRESETS,
+  combineDiscoveryPillars,
+  inspectDiscoveryCell,
+  type DiscoveryCellInspection,
+  type DiscoveryPillarId,
+  type DiscoveryResult,
+} from "../lib/discoveryPillars";
 
-interface PageState {
-  sort: SortMode;
-  filters: Filters;
-  selected: string | null;
-  balance: number;
-  multipliers: Multipliers;
-  pois: Poi[];
-  poiSort: boolean;
+const TALLINN_CENTER: [number, number] = [24.7536, 59.437];
+const TALLINN_ZOOM = 11.4;
+const TALLINN_BBOX: BBoxLike = {
+  minlon: 24.55,
+  minlat: 59.35,
+  maxlon: 24.96,
+  maxlat: 59.51,
+};
+
+const MAX_FETCH_CONCURRENCY = 12;
+const STORE_KEY = "hf-discovery-v1";
+const MAX_PINNED = 3;
+
+const FOCUS_CHIPS: readonly {
+  label: string;
+  center: [number, number];
+  zoom: number;
+}[] = [
+  { label: "Tallinn", center: [24.7536, 59.437], zoom: 11.4 },
+  { label: "Kesklinn", center: [24.7536, 59.437], zoom: 13.2 },
+  { label: "Kristiine / Tondi", center: [24.725, 59.413], zoom: 13.5 },
+  { label: "Põhja-Tallinn", center: [24.718, 59.45], zoom: 13.0 },
+  { label: "Nõmme", center: [24.682, 59.386], zoom: 12.8 },
+  { label: "Pirita", center: [24.835, 59.468], zoom: 12.8 },
+  { label: "Kogu Eesti", center: [25.0, 58.75], zoom: 7.0 },
+];
+
+interface LayerFeed {
+  id: LayerId;
+  title: string;
+  points?: LayerPoint[];
+  raster?: StandardRaster;
 }
 
-function toQuery(s: PageState): string {
-  const q = new URLSearchParams({ sort: s.sort });
-  if (s.filters.county) q.set("county", s.filters.county);
-  if (s.filters.maxPrice !== null) q.set("maxPrice", String(s.filters.maxPrice));
-  if (s.filters.minRooms !== null) q.set("minRooms", String(s.filters.minRooms));
-  if (s.filters.minLiv !== null) q.set("minLiv", String(s.filters.minLiv));
-  if (s.selected) q.set("selected", s.selected);
-  if (s.balance !== DEFAULT_BALANCE) q.set("bal", String(s.balance));
-  const w = weightsToParam(s.multipliers);
-  if (w) q.set("w", w);
-  for (const p of poisToParams(s.pois)) q.append("poi", p);
-  if (s.poiSort) q.set("poisort", "1");
-  return `?${q.toString()}`;
+interface PinnedSpot {
+  id: string;
+  label: string;
+  lon: number;
+  lat: number;
+  snapshot: DiscoveryCellInspection;
 }
 
-function HomeInner() {
-  const params = useSearchParams();
-  const router = useRouter();
-  const state: PageState = {
-    sort: parseSortParam(params.get("sort")),
-    filters: parseFilterParams(params),
-    selected: params.get("selected"),
-    balance: parseBalanceParam(params.get("bal")),
-    multipliers: parseWeightsParam(params.get("w")),
-    pois: parsePois(params),
-    poiSort: params.get("poisort") === "1",
-  };
-  const { sort, filters, selected, balance, multipliers, pois, poiSort } = state;
+interface StoredDiscovery {
+  weights: Record<DiscoveryPillarId, number>;
+  pearlSynergy: number;
+  hazardFloor: boolean;
+  activePreset: string | null;
+  prevWeights: Partial<Record<DiscoveryPillarId, number>>;
+}
 
-  const [listings, setListings] = useState<MockListing[] | null>(null);
-  const [armed, setArmed] = useState(false);
-  const [pendingLabel, setPendingLabel] = useState("Punkt");
+function initialCamera(): {
+  center: [number, number];
+  zoom: number;
+  fromUrl: boolean;
+} {
+  if (typeof window === "undefined") {
+    return { center: TALLINN_CENTER, zoom: TALLINN_ZOOM, fromUrl: false };
+  }
+  const parts = new URLSearchParams(window.location.search)
+    .get("c")
+    ?.split(",")
+    .map(Number);
+  if (!parts || parts.length !== 3 || !parts.every(Number.isFinite)) {
+    return { center: TALLINN_CENTER, zoom: TALLINN_ZOOM, fromUrl: false };
+  }
+  const [lon, lat, zoom] = parts;
+  if (
+    lon < -180 ||
+    lon > 180 ||
+    lat < -90 ||
+    lat > 90 ||
+    zoom < 0 ||
+    zoom > 22
+  ) {
+    return { center: TALLINN_CENTER, zoom: TALLINN_ZOOM, fromUrl: false };
+  }
+  return { center: [lon, lat], zoom, fromUrl: true };
+}
 
-  useEffect(() => {
-    let live = true;
-    setListings(null); // skeleton while (re)loading
-    fetchListings(sort).then((items) => {
-      if (live) setListings(items);
-    });
-    return () => {
-      live = false;
+const POLYGON_AREA_LAYER_IDS = new Set<LayerId>([
+  "noise",
+  "seveso",
+  "floodzone",
+  "forest",
+  "shed-15-peak",
+]);
+
+function noiseBandScore(leg: unknown, bandDb: number): number {
+  const eff = leg === "Lnight" ? bandDb + 5 : bandDb;
+  if (eff >= 70) return 5;
+  if (eff >= 65) return 20;
+  if (eff >= 60) return 40;
+  if (eff >= 55) return 60;
+  if (eff >= 50) return 75;
+  return 85;
+}
+
+function toLonLatRing(
+  raw: unknown,
+  flipLatLon: boolean,
+): [number, number][] | null {
+  if (!Array.isArray(raw) || raw.length < 3) return null;
+  const ring: [number, number][] = [];
+  for (const pt of raw) {
+    if (!Array.isArray(pt) || pt.length < 2) continue;
+    const a = Number(pt[0]);
+    const b = Number(pt[1]);
+    if (!Number.isFinite(a) || !Number.isFinite(b)) continue;
+    ring.push(flipLatLon ? [b, a] : [a, b]);
+  }
+  return ring.length >= 3 ? ring : null;
+}
+
+async function fetchPolygonAreaFeed(
+  id: LayerId,
+  title: string,
+  grid: { cols: number; rows: number; bbox: BBoxLike },
+  fresh: () => boolean,
+): Promise<LayerFeed | null> {
+  const url =
+    id === "shed-15-peak"
+      ? `/api/layers/sheds/areas?layer=${encodeURIComponent(id)}`
+      : `/api/layers/${encodeURIComponent(id)}/areas`;
+
+  try {
+    const res = await fetch(url);
+    if (!fresh() || !res.ok) return null;
+    const body: unknown = await res.json();
+    if (!fresh()) return null;
+    if (
+      !body ||
+      typeof body !== "object" ||
+      !Array.isArray((body as { areas?: unknown }).areas)
+    ) {
+      return null;
+    }
+    const rawAreas = (body as { areas: unknown[] }).areas;
+    if (rawAreas.length === 0) return null;
+
+    const polyAreas: Array<{ ring: [number, number][]; score: number }> = [];
+
+    if (id === "shed-15-peak") {
+      for (const item of rawAreas) {
+        if (!item || typeof item !== "object") continue;
+        const ring = toLonLatRing((item as { ring?: unknown }).ring, true);
+        if (ring) polyAreas.push({ ring, score: 92 });
+      }
+      if (polyAreas.length === 0) return null;
+      return {
+        id,
+        title,
+        raster: rasterizePolygonAreas(polyAreas, grid, 20, "max"),
+      };
+    }
+
+    const pushMultiRings = (rawRings: unknown, score: number) => {
+      if (!Array.isArray(rawRings)) return;
+      for (const r of rawRings) {
+        const ring = toLonLatRing(r, false);
+        if (ring) polyAreas.push({ ring, score });
+      }
     };
-  }, [sort]);
 
-  const go = (patch: Partial<PageState>) => {
-    router.replace(toQuery({ ...state, ...patch }), { scroll: false });
-  };
-  const setSort = (v: SortMode) => go({ sort: v });
-  const setFilters = (f: Filters) => go({ filters: f });
-  const setSelected = (id: string) => go({ selected: id });
+    if (id === "noise") {
+      for (const item of rawAreas) {
+        if (!item || typeof item !== "object") continue;
+        const o = item as { leg?: unknown; band_db?: unknown; r?: unknown };
+        if (typeof o.band_db !== "number" || !Number.isFinite(o.band_db)) {
+          continue;
+        }
+        pushMultiRings(o.r, noiseBandScore(o.leg, o.band_db));
+      }
+      if (polyAreas.length === 0) return null;
+      return {
+        id,
+        title,
+        raster: rasterizePolygonAreas(polyAreas, grid, 90, "min"),
+      };
+    }
 
-  // #74: client-side re-score. Untouched sliders reproduce base scores
-  // exactly (score_combined from the API is kept); any deviation recomputes
-  // weighted livability + combined and labels the card "Kaalutud".
-  const customized = !isDefaultWeights(multipliers, balance);
-  const scored = useMemo(() => {
-    if (listings === null) return null;
-    if (!customized && pois.length === 0) return listings;
-    return listings.map((l) => {
-      const out: MockListing = { ...l };
-      if (customized) {
-        const w = weightedLivability(l.dims, multipliers);
-        if (w !== null) {
-          out.score_weighted = w;
-          out.score_combined = combinedScore(w, l.discount_pct, balance / 100);
-        } else {
-          out.score_combined = combinedScore(
-            l.score_livability,
-            l.discount_pct,
-            balance / 100,
+    const spec: {
+      inside: number;
+      outside: number;
+      combine: "min" | "max";
+    } =
+      id === "seveso"
+        ? { inside: 10, outside: 100, combine: "min" }
+        : id === "floodzone"
+          ? { inside: 15, outside: 100, combine: "min" }
+          : { inside: 90, outside: 25, combine: "max" };
+
+    for (const item of rawAreas) {
+      if (!item || typeof item !== "object") continue;
+      pushMultiRings((item as { r?: unknown }).r, spec.inside);
+    }
+    if (polyAreas.length === 0) return null;
+    return {
+      id,
+      title,
+      raster: rasterizePolygonAreas(
+        polyAreas,
+        grid,
+        spec.outside,
+        spec.combine,
+      ),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function isUsableProvenance(p: LayerProvenance): boolean {
+  return (
+    p === "live" ||
+    p === "cache" ||
+    p === "stale" ||
+    p === "snapshot" ||
+    p === "empty"
+  );
+}
+
+function loadStored(): StoredDiscovery | null {
+  try {
+    const raw = window.localStorage.getItem(STORE_KEY);
+    if (!raw) return null;
+    const json: unknown = JSON.parse(raw);
+    if (!json || typeof json !== "object") return null;
+    const body = json as Record<string, unknown>;
+
+    const weights: Record<DiscoveryPillarId, number> = {
+      ...DEFAULT_PILLAR_WEIGHTS,
+    };
+    if (body.weights && typeof body.weights === "object") {
+      const wMap = body.weights as Record<string, unknown>;
+      for (const id of DISCOVERY_PILLARS) {
+        const v = wMap[id];
+        if (typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 2) {
+          weights[id] = v;
+        }
+      }
+    }
+
+    const pearlSynergy =
+      typeof body.pearlSynergy === "number" &&
+      Number.isFinite(body.pearlSynergy) &&
+      body.pearlSynergy >= 0 &&
+      body.pearlSynergy <= 1
+        ? body.pearlSynergy
+        : 0.5;
+
+    const hazardFloor =
+      typeof body.hazardFloor === "boolean" ? body.hazardFloor : true;
+
+    const activePreset =
+      typeof body.activePreset === "string" || body.activePreset === null
+        ? body.activePreset
+        : "balanced";
+
+    const prevWeights: Partial<Record<DiscoveryPillarId, number>> = {};
+    if (body.prevWeights && typeof body.prevWeights === "object") {
+      const pMap = body.prevWeights as Record<string, unknown>;
+      for (const id of DISCOVERY_PILLARS) {
+        const v = pMap[id];
+        if (typeof v === "number" && Number.isFinite(v) && v > 0 && v <= 2) {
+          prevWeights[id] = v;
+        }
+      }
+    }
+
+    return { weights, pearlSynergy, hazardFloor, activePreset, prevWeights };
+  } catch {
+    return null;
+  }
+}
+
+function scoreTone(score: number): { bg: string; fg: string; bar: string } {
+  if (score >= 65) {
+    return { bg: "#dcfce7", fg: "#15803d", bar: "#16a34a" };
+  }
+  if (score >= 40) {
+    return { bg: "#fef3c7", fg: "#b45309", bar: "#d97706" };
+  }
+  return { bg: "#fee2e2", fg: "#b91c1c", bar: "#dc2626" };
+}
+
+function formatDelta(delta: number | null): { text: string; color: string } {
+  if (delta === null || !Number.isFinite(delta)) {
+    return { text: "—", color: "#94a3b8" };
+  }
+  const r = Math.round(delta);
+  if (r > 0) return { text: `+${r}`, color: "#15803d" };
+  if (r < 0) return { text: `\u2212${Math.abs(r)}`, color: "#b91c1c" };
+  return { text: "0", color: "#64748b" };
+}
+
+function formatWeight(w: number): string {
+  return `×${Number(w.toFixed(2))}`;
+}
+
+export default function TallinnDiscoveryPage() {
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [view, setView] = useState<BBoxLike>(TALLINN_BBOX);
+  const [feeds, setFeeds] = useState<LayerFeed[]>([]);
+  const [loadedCount, setLoadedCount] = useState(0);
+  const [totalCount, setTotalCount] = useState(DISCOVERY_LAYER_IDS.length);
+  const [building, setBuilding] = useState(true);
+
+  const [weights, setWeights] = useState<Record<DiscoveryPillarId, number>>({
+    ...DEFAULT_PILLAR_WEIGHTS,
+  });
+  const [pearlSynergy, setPearlSynergy] = useState(0.5);
+  const [hazardFloor, setHazardFloor] = useState(true);
+  const [activePreset, setActivePreset] = useState<string | null>("balanced");
+
+  const [selectedSpot, setSelectedSpot] = useState<DiscoveryCellInspection | null>(
+    null,
+  );
+  const [pinnedSpots, setPinnedSpots] = useState<PinnedSpot[]>([]);
+
+  const prevWeightsRef = useRef<Partial<Record<DiscoveryPillarId, number>>>({});
+  const hydratedRef = useRef(false);
+  const requestRef = useRef(0);
+  const pinSeqRef = useRef(1);
+
+  const mapDiv = useRef<HTMLDivElement>(null);
+  const mapRef = useRef<import("maplibre-gl").Map | null>(null);
+  const tipRef = useRef<HTMLDivElement>(null);
+  const layerRef = useRef<ValueHeatLayer | null>(null);
+
+  const discoveryRef = useRef<DiscoveryResult | null>(null);
+  const maskRef = useRef<Uint8Array | null>(null);
+  const builtRef = useRef<BuiltRaster[]>([]);
+  const titlesRef = useRef<Record<string, string>>({});
+
+  // Hydrate persisted state once on client mount.
+  useEffect(() => {
+    const stored = loadStored();
+    if (stored) {
+      setWeights(stored.weights);
+      setPearlSynergy(stored.pearlSynergy);
+      setHazardFloor(stored.hazardFloor);
+      setActivePreset(stored.activePreset);
+      prevWeightsRef.current = stored.prevWeights;
+    }
+    return () => {
+      hydratedRef.current = false;
+    };
+  }, []);
+
+  // Persist user preferences after initial hydration.
+  useEffect(() => {
+    if (!hydratedRef.current) {
+      hydratedRef.current = true;
+      return;
+    }
+    try {
+      window.localStorage.setItem(
+        STORE_KEY,
+        JSON.stringify({
+          weights,
+          pearlSynergy,
+          hazardFloor,
+          activePreset,
+          prevWeights: prevWeightsRef.current,
+        }),
+      );
+    } catch {
+      // Best-effort persistence (private mode / storage quota).
+    }
+  }, [weights, pearlSynergy, hazardFloor, activePreset]);
+
+  // Resize MapLibre smoothly when sidebar toggles.
+  useEffect(() => {
+    const raf = requestAnimationFrame(() => {
+      mapRef.current?.resize();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [sidebarOpen]);
+
+  // Fetch ONLY the curated DISCOVERY_LAYER_IDS with a 12-worker pool.
+  useEffect(() => {
+    let cancelled = false;
+    const reqId = ++requestRef.current;
+    const fresh = () => !cancelled && reqId === requestRef.current;
+
+    const discoverySet = new Set<LayerId>(DISCOVERY_LAYER_IDS);
+    const eligible = LAYERS.filter((l) => {
+      if (!discoverySet.has(l.id)) return false;
+      try {
+        return bonusSpecFor(l.id).kind !== "pins";
+      } catch {
+        return false;
+      }
+    });
+
+    const fetchGrid = aggregateGridFor(view);
+    setTotalCount(eligible.length);
+    setLoadedCount(0);
+    setBuilding(true);
+
+    let done = 0;
+    let nextIdx = 0;
+    const results: (LayerFeed | null)[] = new Array(eligible.length).fill(null);
+
+    const fetchOne = async (
+      l: (typeof eligible)[number],
+    ): Promise<LayerFeed | null> => {
+      if (POLYGON_AREA_LAYER_IDS.has(l.id)) {
+        return fetchPolygonAreaFeed(l.id, l.title, fetchGrid, fresh);
+      }
+      try {
+        const res = await fetchLayerPoints(l.id, view);
+        if (!fresh()) return null;
+        if (isUsableProvenance(res.provenance) && res.points.length > 0) {
+          return { id: l.id, title: l.title, points: res.points };
+        }
+      } catch {
+        if (!fresh()) return null;
+      }
+      try {
+        const q = new URLSearchParams({
+          minlon: String(fetchGrid.bbox.minlon),
+          minlat: String(fetchGrid.bbox.minlat),
+          maxlon: String(fetchGrid.bbox.maxlon),
+          maxlat: String(fetchGrid.bbox.maxlat),
+          cols: String(fetchGrid.cols),
+          rows: String(fetchGrid.rows),
+        });
+        const winRes = await fetch(
+          `/api/layers/${encodeURIComponent(l.id)}/window?${q}`,
+        );
+        if (!fresh()) return null;
+        if (winRes.ok) {
+          const doc = cleanRaster(await winRes.json());
+          const raster = doc ? standardFromWalkRaster(doc) : null;
+          if (raster && raster.bytes.some((b) => b !== STANDARD_UNKNOWN)) {
+            return { id: l.id, title: l.title, raster };
+          }
+        }
+      } catch {
+        if (!fresh()) return null;
+      }
+      return null;
+    };
+
+    const worker = async () => {
+      while (fresh()) {
+        const idx = nextIdx++;
+        if (idx >= eligible.length) return;
+        const outcome = await fetchOne(eligible[idx]);
+        if (!fresh()) return;
+        results[idx] = outcome;
+        done += 1;
+        setLoadedCount(done);
+      }
+    };
+
+    const poolSize = Math.min(MAX_FETCH_CONCURRENCY, eligible.length);
+    void Promise.all(Array.from({ length: poolSize }, () => worker())).then(
+      () => {
+        if (!fresh()) return;
+        const ok: LayerFeed[] = [];
+        for (const r of results) {
+          if (r) ok.push(r);
+        }
+        setFeeds(ok);
+        setBuilding(false);
+      },
+    );
+
+    return () => {
+      cancelled = true;
+    };
+  }, [view]);
+
+  // Memoize standard raster builds on [feeds, grid] only.
+  const grid = useMemo(() => aggregateGridFor(view), [view]);
+  const built = useMemo(() => buildStandardRasters(feeds, grid), [feeds, grid]);
+  const mask = useMemo(() => waterMaskFor(grid), [grid]);
+  const titles = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const l of LAYERS) map[l.id] = l.title;
+    for (const f of feeds) map[f.id] = f.title;
+    return map;
+  }, [feeds]);
+
+  builtRef.current = built;
+  titlesRef.current = titles;
+  maskRef.current = mask;
+
+  // Defer slider/toggle updates so dragging sliders stays butter-smooth.
+  const deferred = useDeferredValue({ weights, pearlSynergy, hazardFloor });
+
+  const discovery = useMemo<DiscoveryResult | null>(() => {
+    if (built.length === 0) return null;
+    return combineDiscoveryPillars(built, grid, deferred.weights, {
+      pearlSynergy: deferred.pearlSynergy,
+      hazardFloor: deferred.hazardFloor,
+      water: mask,
+    });
+  }, [built, grid, deferred, mask]);
+
+  const scale = useMemo(
+    () => (discovery ? viewportScaleFor(discovery.field, mask) : null),
+    [discovery, mask],
+  );
+
+  // Push updated RGBA heatmap field to ValueHeatLayer.
+  useEffect(() => {
+    discoveryRef.current = discovery;
+    const layer = layerRef.current;
+    if (!layer) return;
+    if (!discovery) {
+      layer.setField(null, 0, 0, [0, 0, 0, 0]);
+      return;
+    }
+    const b = discovery.field.bbox;
+    layer.setField(
+      aggregateToRgba(discovery.field, scale, mask),
+      discovery.field.cols,
+      discovery.field.rows,
+      [b.minlon, b.minlat, b.maxlon, b.maxlat],
+    );
+  }, [discovery, scale, mask]);
+
+  // Mount MapLibre GL + ValueHeatLayer + hover tooltip + click inspector.
+  useEffect(() => {
+    let cancelled = false;
+    let map: { remove: () => void } | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const cam = initialCamera();
+
+    (async () => {
+      const maplibregl = (await import(
+        "maplibre-gl"
+      )) as typeof import("maplibre-gl");
+      if (cancelled || !mapDiv.current) return;
+
+      const mapObj = new maplibregl.Map({
+        container: mapDiv.current,
+        style: "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json",
+        center: cam.center,
+        zoom: cam.zoom,
+        attributionControl: { compact: true },
+      });
+      mapRef.current = mapObj;
+      map = { remove: () => mapObj.remove() };
+
+      const layer = new ValueHeatLayer("discovery-heat");
+      layerRef.current = layer;
+
+      mapObj.on("load", () => {
+        if (cancelled) return;
+        const styleLayers = mapObj.getStyle()?.layers;
+        const beforeId = styleLayers?.find(
+          (l) => l.type === "line" || l.type === "symbol",
+        )?.id;
+        try {
+          if (beforeId) {
+            mapObj.addLayer(
+              layer as unknown as maplibregl.CustomLayerInterface,
+              beforeId,
+            );
+          } else {
+            mapObj.addLayer(
+              layer as unknown as maplibregl.CustomLayerInterface,
+            );
+          }
+        } catch {
+          mapObj.addLayer(layer as unknown as maplibregl.CustomLayerInterface);
+        }
+
+        if (cam.fromUrl) {
+          const vb = mapObj.getBounds();
+          setView({
+            minlon: vb.getWest(),
+            minlat: vb.getSouth(),
+            maxlon: vb.getEast(),
+            maxlat: vb.getNorth(),
+          });
+        }
+
+        const d = discoveryRef.current;
+        if (d) {
+          const b = d.field.bbox;
+          const m = maskRef.current;
+          layer.setField(
+            aggregateToRgba(d.field, viewportScaleFor(d.field, m), m),
+            d.field.cols,
+            d.field.rows,
+            [b.minlon, b.minlat, b.maxlon, b.maxlat],
           );
         }
-      }
-      if (pois.length > 0) {
-        out.poiLines = pois
-          .map((p) => poiBadge(l.lat, l.lon, p))
-          .filter((s): s is string => s !== null);
-      }
-      return out;
-    });
-  }, [listings, customized, multipliers, balance, pois]);
+      });
 
-  const visible = useMemo(() => {
-    if (scored === null) return null;
-    const filtered = applyFilters(scored, filters);
-    // Custom weights change score_combined after the fetch: re-sort so the
-    // visible order matches the buyer's weights, not the server default.
-    const ordered = customized ? sortListings(filtered, sort) : filtered;
-    if (poiSort && pois.length > 0) {
-      const mins = (l: MockListing): number => {
-        let best = Infinity;
-        for (const p of pois) {
-          const m = poiMinutes(l.lat, l.lon, p);
-          if (m && m.car < best) best = m.car;
-        }
-        return best;
+      const schedule = () => {
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+          if (cancelled) return;
+          const vb = mapObj.getBounds();
+          setView({
+            minlon: vb.getWest(),
+            minlat: vb.getSouth(),
+            maxlon: vb.getEast(),
+            maxlat: vb.getNorth(),
+          });
+          try {
+            const c = mapObj.getCenter();
+            const z = mapObj.getZoom();
+            const url = new URL(window.location.href);
+            url.searchParams.set(
+              "c",
+              `${c.lng.toFixed(4)},${c.lat.toFixed(4)},${z.toFixed(2)}`,
+            );
+            window.history.replaceState(null, "", url.toString());
+          } catch {
+            // Best-effort deep-link sync.
+          }
+        }, 600);
       };
-      return [...ordered].sort((a, b) => mins(a) - mins(b));
-    }
-    return ordered;
-  }, [scored, filters, poiSort, pois, customized, sort]);
-  const counties = useMemo(
-    () => countiesIn(listings ?? MOCK_LISTINGS),
-    [listings],
-  );
 
-  // Tops describe the visible (live, filtered) list, not the mock set.
-  const topSource = visible && visible.length > 0 ? visible : MOCK_LISTINGS;
-  const top = {
-    combined: sortListings(topSource, "combined")[0],
-    livability: sortListings(topSource, "livability")[0],
-    deal: sortListings(topSource, "deal")[0],
-  };
+      mapObj.on("moveend", schedule);
+      mapObj.on("zoomend", schedule);
 
-  return (
-    <main>
-      <nav
-        aria-label="Kaardivaated"
-        style={{ display: "flex", gap: "1rem", marginBottom: "0.75rem", fontSize: "0.95rem" }}
-      >
-        <Link href="/layers">Kihid (170+)</Link>
-        <Link href="/layers/aggregate">Kombineeritud kaart</Link>
-      </nav>
-      <h1>Kodud Eestis — parimast halvimani</h1>
-      <SortBar
-        value={sort}
-        onChange={setSort}
-        count={visible?.length ?? MOCK_LISTINGS.length}
-      />
-      <FilterBar
-        value={filters}
-        counties={counties}
-        onChange={setFilters}
-        onReset={() => setFilters({ county: "", maxPrice: null, minRooms: null, minLiv: null })}
-      />
-      {listings !== null && (
-        <p aria-live="polite">
-          Näitan {visible?.length ?? 0} / {listings.length} kuulutusest
-        </p>
-      )}
-      <TradeoffHint combinedTop={top.combined} livabilityTop={top.livability} dealTop={top.deal} />
-      <WeightsPanel
-        balance={balance}
-        multipliers={multipliers}
-        onBalance={(v) => go({ balance: v })}
-        onMultipliers={(v) => go({ multipliers: v })}
-        onReset={() => go({ balance: DEFAULT_BALANCE, multipliers: {} })}
-      />
-      <PoiPanel
-        pois={pois}
-        armed={armed}
-        sortByPoi={poiSort}
-        onRemove={(i) => go({ pois: pois.filter((_, j) => j !== i) })}
-        onArm={(a, label) => {
-          setArmed(a);
-          setPendingLabel(label);
-        }}
-        onSortByPoi={(v) => go({ poiSort: v })}
-      />
-      <ListingMap
-        listings={visible ?? undefined}
-        selectedId={selected}
-        onPickLocation={
-          armed
-            ? (lon, lat) => {
-                setArmed(false);
-                go({ pois: [...pois, { lat, lon, label: pendingLabel }] });
-              }
-            : undefined
+      mapObj.on("click", (e) => {
+        const d = discoveryRef.current;
+        if (!d) return;
+        const hit = inspectDiscoveryCell(
+          d,
+          builtRef.current,
+          titlesRef.current,
+          e.lngLat.lng,
+          e.lngLat.lat,
+          maskRef.current,
+        );
+        if (hit && !hit.water) {
+          setSelectedSpot(hit);
         }
-      />
-      {visible === null ? (
-        <ol aria-busy="true" aria-label="Loend laeb">
-          {[0, 1, 2].map((i) => (
-            <li key={i} aria-hidden="true">
-              Laadimine…
-            </li>
-          ))}
-        </ol>
-      ) : visible.length === 0 ? (
-        <div role="status">
-          <p>Ükski kuulutus ei vasta filtritele.</p>
-          <button
-            type="button"
-            onClick={() => setFilters({ county: "", maxPrice: null, minRooms: null, minLiv: null })}
-          >
-            Tühjenda filtrid
-          </button>
-        </div>
-      ) : (
-        <ol>
-          {visible.map((l, i) => (
-            <li key={l.id}>
-              <ListingCard listing={l} rank={i + 1} onSelect={setSelected} />
-            </li>
-          ))}
-        </ol>
-      )}
-      {selected && <p aria-live="polite">Valitud: {selected}</p>}
-    </main>
-  );
-}
+      });
 
-export default function Home() {
+      const canvas = mapObj.getCanvas();
+      canvas.style.cursor = "crosshair";
+
+      canvas.addEventListener("mousemove", (e: MouseEvent) => {
+        const tip = tipRef.current;
+        const d = discoveryRef.current;
+        if (!tip || !d) return;
+        const rect = canvas.getBoundingClientRect();
+        const ll = mapObj.unproject([
+          e.clientX - rect.left,
+          e.clientY - rect.top,
+        ]);
+        const hit = inspectDiscoveryCell(
+          d,
+          builtRef.current,
+          titlesRef.current,
+          ll.lng,
+          ll.lat,
+          maskRef.current,
+        );
+        if (!hit) {
+          tip.style.display = "none";
+          return;
+        }
+        tip.style.display = "block";
+        const left = Math.min(
+          e.clientX - rect.left + 14,
+          Math.max(8, rect.width - 280),
+        );
+        const top = Math.min(
+          e.clientY - rect.top + 14,
+          Math.max(8, rect.height - 110),
+        );
+        tip.style.left = `${left}px`;
+        tip.style.top = `${top}px`;
+
+        if (hit.water) {
+          tip.textContent = "Vesi";
+          return;
+        }
+
+        const lines: string[] = [`Skoor ${Math.round(hit.score)}`];
+        if (hit.topStrengths.length > 0) {
+          const topTwo = hit.topStrengths
+            .slice(0, 2)
+            .map((s) => `${s.title} (${Math.round(s.score)})`)
+            .join(", ");
+          lines.push(`+ ${topTwo}`);
+        }
+        if (hit.regretFlags.length > 0) {
+          lines.push(`⚠ ${hit.regretFlags[0].warning}`);
+        }
+        tip.textContent = lines.join("\n");
+      });
+
+      canvas.addEventListener("mouseleave", () => {
+        if (tipRef.current) tipRef.current.style.display = "none";
+      });
+    })();
+
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+      layerRef.current = null;
+      mapRef.current = null;
+      try {
+        map?.remove();
+      } catch {
+        // Map teardown race.
+      }
+    };
+  }, []);
+
+  // Recompute live inspection for the selected spot when weights/synergy change.
+  const activeInspection = useMemo<DiscoveryCellInspection | null>(() => {
+    if (!selectedSpot) return null;
+    if (!discovery) return selectedSpot;
+    const live = inspectDiscoveryCell(
+      discovery,
+      built,
+      titles,
+      selectedSpot.lon,
+      selectedSpot.lat,
+      mask,
+    );
+    return live && !live.water ? live : selectedSpot;
+  }, [selectedSpot, discovery, built, titles, mask]);
+
+  // Resolve live inspections for pinned spots (falling back to snapshot if panned away).
+  const resolvedPinned = useMemo(() => {
+    return pinnedSpots.map((spot) => {
+      if (!discovery) return { ...spot, data: spot.snapshot };
+      const live = inspectDiscoveryCell(
+        discovery,
+        built,
+        titles,
+        spot.lon,
+        spot.lat,
+        mask,
+      );
+      return { ...spot, data: live && !live.water ? live : spot.snapshot };
+    });
+  }, [pinnedSpots, discovery, built, titles, mask]);
+
+  const applyPreset = useCallback((presetId: string) => {
+    const preset = DISCOVERY_PRESETS.find((p) => p.id === presetId);
+    if (!preset) return;
+    setWeights({ ...preset.weights });
+    setPearlSynergy(preset.pearlSynergy);
+    prevWeightsRef.current = {};
+    setActivePreset(preset.id);
+  }, []);
+
+  const togglePillar = useCallback((id: DiscoveryPillarId, fallback: number) => {
+    setWeights((prev) => {
+      const current = prev[id];
+      if (current > 0) {
+        prevWeightsRef.current[id] = current;
+        return { ...prev, [id]: 0 };
+      }
+      const restored = prevWeightsRef.current[id] ?? fallback;
+      return { ...prev, [id]: restored > 0 ? restored : fallback };
+    });
+    setActivePreset(null);
+  }, []);
+
+  const updatePillarWeight = useCallback(
+    (id: DiscoveryPillarId, value: number) => {
+      setWeights((prev) => ({ ...prev, [id]: value }));
+      if (value > 0) prevWeightsRef.current[id] = value;
+      setActivePreset(null);
+    },
+    [],
+  );
+
+  const resetAll = useCallback(() => {
+    setWeights({ ...DEFAULT_PILLAR_WEIGHTS });
+    setPearlSynergy(0.5);
+    setHazardFloor(true);
+    setActivePreset("balanced");
+    prevWeightsRef.current = {};
+  }, []);
+
+  const focusMap = useCallback((center: [number, number], zoom: number) => {
+    mapRef.current?.flyTo({ center, zoom, duration: 550 });
+  }, []);
+
+  const isSelectedPinned = useMemo(() => {
+    if (!activeInspection) return false;
+    return pinnedSpots.some(
+      (p) =>
+        Math.abs(p.lon - activeInspection.lon) < 1e-4 &&
+        Math.abs(p.lat - activeInspection.lat) < 1e-4,
+    );
+  }, [activeInspection, pinnedSpots]);
+
+  const pinSelectedSpot = useCallback(() => {
+    if (!activeInspection || isSelectedPinned || pinnedSpots.length >= MAX_PINNED) {
+      return;
+    }
+    const seq = pinSeqRef.current++;
+    setPinnedSpots((prev) => [
+      ...prev,
+      {
+        id: `pin-${seq}`,
+        label: `Koht #${seq}`,
+        lon: activeInspection.lon,
+        lat: activeInspection.lat,
+        snapshot: activeInspection,
+      },
+    ]);
+  }, [activeInspection, isSelectedPinned, pinnedSpots.length]);
+
+  const removePinnedSpot = useCallback((id: string) => {
+    setPinnedSpots((prev) => prev.filter((p) => p.id !== id));
+  }, []);
+
+  const flyToPinned = useCallback((spot: PinnedSpot) => {
+    const map = mapRef.current;
+    if (!map) return;
+    map.flyTo({
+      center: [spot.lon, spot.lat],
+      zoom: Math.max(map.getZoom(), 13.5),
+      duration: 500,
+    });
+  }, []);
+
   return (
-    <Suspense>
-      <HomeInner />
-    </Suspense>
+    <div
+      style={{
+        display: "flex",
+        width: "100vw",
+        height: "100vh",
+        overflow: "hidden",
+        background: "#f8fafc",
+        color: "#0f172a",
+      }}
+    >
+      {/* Left collapsible control sidebar */}
+      {sidebarOpen && (
+        <aside
+          aria-label="Avastuskaardi seaded"
+          style={{
+            width: 344,
+            minWidth: 320,
+            maxWidth: "88vw",
+            height: "100vh",
+            overflowY: "auto",
+            background: "#ffffff",
+            borderRight: "1px solid #e2e8f0",
+            padding: "14px 16px 20px",
+            display: "flex",
+            flexDirection: "column",
+            gap: 14,
+            zIndex: 10,
+            boxShadow: "2px 0 12px rgba(15, 23, 42, 0.05)",
+          }}
+        >
+          {/* Header + collapse toggle */}
+          <div
+            style={{
+              display: "flex",
+              alignItems: "flex-start",
+              justifyContent: "space-between",
+              gap: 8,
+            }}
+          >
+            <div>
+              <h1
+                style={{
+                  fontSize: "1.12rem",
+                  lineHeight: 1.25,
+                  fontWeight: 700,
+                  margin: 0,
+                  color: "#0f172a",
+                }}
+              >
+                Tallinna elukeskkonna avastuskaart
+              </h1>
+              <p
+                style={{
+                  fontSize: "0.78rem",
+                  lineHeight: 1.35,
+                  color: "#64748b",
+                  margin: "4px 0 0",
+                }}
+              >
+                Leia peidetud pärlid — objektiivne baas + sinu eelistused
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSidebarOpen(false)}
+              title="Peida külgpaneel"
+              aria-label="Peida külgpaneel"
+              style={{
+                padding: "4px 8px",
+                fontSize: "0.8rem",
+                borderRadius: 6,
+                border: "1px solid #e2e8f0",
+                background: "#f8fafc",
+                color: "#475569",
+                flexShrink: 0,
+              }}
+            >
+              ‹
+            </button>
+          </div>
+
+          {/* Compact nav links */}
+          <nav
+            aria-label="Vaated"
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              gap: 10,
+              fontSize: "0.78rem",
+              paddingBottom: 10,
+              borderBottom: "1px solid #f1f5f9",
+            }}
+          >
+            <Link
+              href="/layers"
+              style={{ color: "#1d4ed8", textDecoration: "none", fontWeight: 500 }}
+            >
+              Kihid (170+)
+            </Link>
+            <Link
+              href="/layers/aggregate"
+              style={{ color: "#1d4ed8", textDecoration: "none", fontWeight: 500 }}
+            >
+              Ekspertvaade
+            </Link>
+            <Link
+              href="/listings"
+              style={{ color: "#1d4ed8", textDecoration: "none", fontWeight: 500 }}
+            >
+              Kuulutused
+            </Link>
+          </nav>
+
+          {/* Live status line */}
+          <div
+            aria-live="polite"
+            style={{
+              fontSize: "0.76rem",
+              padding: "6px 10px",
+              borderRadius: 8,
+              background: building ? "#eff6ff" : "#f0fdf4",
+              border: building ? "1px solid #bfdbfe" : "1px solid #bbf7d0",
+              color: building ? "#1e40af" : "#166534",
+              fontWeight: 500,
+            }}
+          >
+            {building
+              ? `Laen Tallinna kihte… ${loadedCount}/${totalCount}`
+              : `${discovery?.activeLayerCount ?? feeds.length} kihti aktiivne · ruudustik ${grid.cols}×${grid.rows}`}
+          </div>
+
+          {/* 5 Presets */}
+          <section aria-label="Profiilid">
+            <div
+              style={{
+                fontSize: "0.72rem",
+                fontWeight: 700,
+                textTransform: "uppercase",
+                letterSpacing: "0.04em",
+                color: "#64748b",
+                marginBottom: 6,
+              }}
+            >
+              Profiilid
+            </div>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+              {DISCOVERY_PRESETS.map((preset) => {
+                const isActive = activePreset === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    title={preset.description}
+                    aria-pressed={isActive}
+                    onClick={() => applyPreset(preset.id)}
+                    style={{
+                      padding: "5px 9px",
+                      fontSize: "0.77rem",
+                      lineHeight: 1.25,
+                      borderRadius: 8,
+                      border: isActive
+                        ? "1.5px solid #15803d"
+                        : "1px solid #cbd5e1",
+                      background: isActive ? "#15803d" : "#ffffff",
+                      color: isActive ? "#ffffff" : "#1e293b",
+                      fontWeight: isActive ? 600 : 500,
+                      cursor: "pointer",
+                      textAlign: "left",
+                    }}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
+          {/* 7 Pillar controls */}
+          <section aria-label="7 elukeskkonna sammast">
+            <div
+              style={{
+                fontSize: "0.72rem",
+                fontWeight: 700,
+                textTransform: "uppercase",
+                letterSpacing: "0.04em",
+                color: "#64748b",
+                marginBottom: 6,
+              }}
+            >
+              Sammaste kaalud
+            </div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              {DISCOVERY_PILLAR_DEFS.map((def) => {
+                const w = weights[def.id];
+                const checked = w > 0;
+                return (
+                  <div
+                    key={def.id}
+                    style={{
+                      padding: "8px 10px",
+                      borderRadius: 8,
+                      border: "1px solid #e2e8f0",
+                      background: checked ? "#ffffff" : "#f8fafc",
+                      opacity: checked ? 1 : 0.72,
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 6,
+                      }}
+                    >
+                      <label
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 6,
+                          fontSize: "0.82rem",
+                          fontWeight: 600,
+                          color: "#0f172a",
+                          cursor: "pointer",
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          aria-label={`${def.label} sees/väljas`}
+                          onChange={() => togglePillar(def.id, def.defaultWeight)}
+                        />
+                        <span>{def.label}</span>
+                      </label>
+                      <span
+                        style={{
+                          fontSize: "0.75rem",
+                          fontWeight: 600,
+                          fontVariantNumeric: "tabular-nums",
+                          padding: "1px 6px",
+                          borderRadius: 999,
+                          background: checked ? "#f1f5f9" : "#e2e8f0",
+                          color: checked ? "#0f172a" : "#64748b",
+                          flexShrink: 0,
+                        }}
+                      >
+                        {formatWeight(w)}
+                      </span>
+                    </div>
+                    <p
+                      style={{
+                        fontSize: "0.72rem",
+                        lineHeight: 1.32,
+                        color: "#64748b",
+                        margin: "3px 0 6px 20px",
+                      }}
+                    >
+                      {def.description}
+                    </p>
+                    <div style={{ paddingLeft: 20 }}>
+                      <input
+                        type="range"
+                        min={0}
+                        max={2}
+                        step={0.25}
+                        value={w}
+                        aria-label={`${def.label} kaal`}
+                        onChange={(e) =>
+                          updatePillarWeight(def.id, Number(e.target.value))
+                        }
+                        style={{ width: "100%", accentColor: "#15803d" }}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+
+          {/* Discovery modifiers */}
+          <section
+            aria-label="Avastuse modifikaatorid"
+            style={{
+              padding: "10px 12px",
+              borderRadius: 10,
+              background: "#f8fafc",
+              border: "1px solid #e2e8f0",
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+            }}
+          >
+            <div>
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  fontSize: "0.8rem",
+                  fontWeight: 600,
+                  marginBottom: 4,
+                }}
+              >
+                <label htmlFor="pearl-synergy-slider">Pärli-sünergia</label>
+                <span style={{ fontVariantNumeric: "tabular-nums", color: "#15803d" }}>
+                  {Math.round(pearlSynergy * 100)}%
+                </span>
+              </div>
+              <input
+                id="pearl-synergy-slider"
+                type="range"
+                min={0}
+                max={1}
+                step={0.1}
+                value={pearlSynergy}
+                onChange={(e) => {
+                  setPearlSynergy(Number(e.target.value));
+                  setActivePreset(null);
+                }}
+                style={{ width: "100%", accentColor: "#15803d" }}
+              />
+              <p style={{ fontSize: "0.71rem", color: "#64748b", margin: "2px 0 0" }}>
+                Tõstab esile taskud, kus 3+ sammast on samaaegselt tugevad.
+              </p>
+            </div>
+
+            <label
+              style={{
+                display: "flex",
+                alignItems: "flex-start",
+                gap: 8,
+                fontSize: "0.8rem",
+                cursor: "pointer",
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={hazardFloor}
+                onChange={(e) => setHazardFloor(e.target.checked)}
+                style={{ marginTop: 2 }}
+              />
+              <span>
+                <strong>Objektiivne ohupiir</strong>
+                <span
+                  style={{
+                    display: "block",
+                    fontSize: "0.71rem",
+                    color: "#64748b",
+                  }}
+                >
+                  Summutab Seveso, üleujutuse ja ekstreemse müra alad.
+                </span>
+              </span>
+            </label>
+
+            <button
+              type="button"
+              onClick={resetAll}
+              style={{
+                padding: "6px 10px",
+                fontSize: "0.8rem",
+                fontWeight: 600,
+                borderRadius: 8,
+                border: "1px solid #cbd5e1",
+                background: "#ffffff",
+                color: "#334155",
+              }}
+            >
+              Lähtesta
+            </button>
+          </section>
+        </aside>
+      )}
+
+      {/* Right full-bleed map area */}
+      <div
+        style={{
+          flex: 1,
+          position: "relative",
+          height: "100vh",
+          minWidth: 0,
+        }}
+      >
+        <div ref={mapDiv} style={{ width: "100%", height: "100%" }} />
+
+        {/* Hover tooltip */}
+        <div
+          ref={tipRef}
+          style={{
+            display: "none",
+            position: "absolute",
+            pointerEvents: "none",
+            background: "rgba(15, 23, 42, 0.92)",
+            color: "#f8fafc",
+            padding: "6px 10px",
+            borderRadius: 8,
+            fontSize: "0.76rem",
+            lineHeight: 1.4,
+            whiteSpace: "pre-line",
+            maxWidth: 300,
+            zIndex: 25,
+            boxShadow: "0 4px 14px rgba(0, 0, 0, 0.25)",
+          }}
+        />
+
+        {/* Top-left floating quick-focus chips (+ sidebar reopen button when collapsed) */}
+        <div
+          aria-label="Kiirfookus"
+          style={{
+            position: "absolute",
+            top: 12,
+            left: 12,
+            right: activeInspection ? 356 : 12,
+            display: "flex",
+            flexWrap: "wrap",
+            gap: 6,
+            zIndex: 15,
+            pointerEvents: "none",
+          }}
+        >
+          {!sidebarOpen && (
+            <button
+              type="button"
+              onClick={() => setSidebarOpen(true)}
+              style={{
+                pointerEvents: "auto",
+                padding: "5px 10px",
+                fontSize: "0.78rem",
+                fontWeight: 600,
+                borderRadius: 999,
+                border: "1px solid #cbd5e1",
+                background: "#0f172a",
+                color: "#ffffff",
+                boxShadow: "0 2px 8px rgba(15, 23, 42, 0.18)",
+              }}
+            >
+              ☰ Filtrid
+            </button>
+          )}
+          {FOCUS_CHIPS.map((chip) => (
+            <button
+              key={chip.label}
+              type="button"
+              onClick={() => focusMap(chip.center, chip.zoom)}
+              style={{
+                pointerEvents: "auto",
+                padding: "5px 10px",
+                fontSize: "0.77rem",
+                fontWeight: 500,
+                borderRadius: 999,
+                border: "1px solid rgba(203, 213, 225, 0.9)",
+                background: "rgba(255, 255, 255, 0.93)",
+                color: "#0f172a",
+                boxShadow: "0 2px 6px rgba(15, 23, 42, 0.1)",
+                backdropFilter: "blur(6px)",
+              }}
+            >
+              {chip.label}
+            </button>
+          ))}
+        </div>
+
+        {/* Bottom-left compact legend */}
+        <div
+          aria-label="Kaardi legend"
+          style={{
+            position: "absolute",
+            bottom: 14,
+            left: 12,
+            zIndex: 15,
+            background: "rgba(255, 255, 255, 0.94)",
+            border: "1px solid #e2e8f0",
+            borderRadius: 10,
+            padding: "8px 12px",
+            boxShadow: "0 2px 10px rgba(15, 23, 42, 0.12)",
+            backdropFilter: "blur(6px)",
+            fontSize: "0.72rem",
+            color: "#334155",
+            minWidth: 220,
+          }}
+        >
+          <div
+            style={{
+              height: 8,
+              borderRadius: 999,
+              background:
+                "linear-gradient(90deg, #dc2626 0%, #f59e0b 50%, #16a34a 100%)",
+              marginBottom: 4,
+            }}
+          />
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              fontWeight: 500,
+            }}
+          >
+            <span>Nõrgem</span>
+            <span>Keskmine</span>
+            <span style={{ color: "#15803d", fontWeight: 700 }}>Pärl</span>
+          </div>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              marginTop: 6,
+              paddingTop: 5,
+              borderTop: "1px solid #f1f5f9",
+              fontSize: "0.7rem",
+              color: "#64748b",
+            }}
+          >
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+              <span
+                style={{
+                  width: 10,
+                  height: 10,
+                  borderRadius: 3,
+                  background: "#3b82f6",
+                  display: "inline-block",
+                }}
+              />
+              Vesi
+            </span>
+            <span>Kliki kaardil: &ldquo;Miks see koht?&rdquo;</span>
+          </div>
+        </div>
+
+        {/* Click-anywhere "Miks see koht?" Inspector Card */}
+        {activeInspection && (
+          <section
+            aria-label="Miks see koht?"
+            style={{
+              position: "absolute",
+              top: 12,
+              right: 12,
+              width: 336,
+              maxWidth: "calc(100vw - 24px)",
+              maxHeight:
+                resolvedPinned.length > 0
+                  ? "calc(100vh - 220px)"
+                  : "calc(100vh - 24px)",
+              overflowY: "auto",
+              zIndex: 20,
+              background: "rgba(255, 255, 255, 0.97)",
+              border: "1px solid #e2e8f0",
+              borderRadius: 12,
+              padding: "12px 14px",
+              boxShadow: "0 8px 28px rgba(15, 23, 42, 0.16)",
+              backdropFilter: "blur(8px)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+            }}
+          >
+            {/* Card header */}
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: 8,
+              }}
+            >
+              <strong style={{ fontSize: "0.92rem", color: "#0f172a" }}>
+                Miks see koht?
+              </strong>
+              <button
+                type="button"
+                aria-label="Sulge inspektor"
+                onClick={() => setSelectedSpot(null)}
+                style={{
+                  padding: "2px 8px",
+                  fontSize: "0.9rem",
+                  borderRadius: 6,
+                  border: "1px solid #e2e8f0",
+                  background: "#f8fafc",
+                  color: "#475569",
+                }}
+              >
+                ×
+              </button>
+            </div>
+
+            {/* Score badge + coordinates + known layers */}
+            {(() => {
+              const tone = scoreTone(activeInspection.score);
+              return (
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 10,
+                    padding: "8px 10px",
+                    borderRadius: 10,
+                    background: "#f8fafc",
+                    border: "1px solid #e2e8f0",
+                  }}
+                >
+                  <div
+                    style={{
+                      minWidth: 52,
+                      textAlign: "center",
+                      padding: "6px 8px",
+                      borderRadius: 8,
+                      background: tone.bg,
+                      color: tone.fg,
+                      fontWeight: 800,
+                      fontSize: "1.25rem",
+                      lineHeight: 1,
+                      fontVariantNumeric: "tabular-nums",
+                    }}
+                  >
+                    {Math.round(activeInspection.score)}
+                  </div>
+                  <div style={{ fontSize: "0.75rem", color: "#475569" }}>
+                    <div style={{ fontWeight: 600, color: "#0f172a" }}>
+                      {activeInspection.lat.toFixed(4)},{" "}
+                      {activeInspection.lon.toFixed(4)}
+                    </div>
+                    <div>
+                      {activeInspection.known} aktiivset kihti · skaala 0–100
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* 7 pillars with progress bars & delta vs Tallinn median */}
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  fontSize: "0.7rem",
+                  fontWeight: 700,
+                  textTransform: "uppercase",
+                  letterSpacing: "0.04em",
+                  color: "#64748b",
+                }}
+              >
+                <span>7 sammast</span>
+                <span>skoor · vs mediaan</span>
+              </div>
+              {activeInspection.pillars.map((p) => {
+                const s = p.score !== null ? Math.round(p.score) : null;
+                const tone = s !== null ? scoreTone(s) : null;
+                const d = formatDelta(p.delta);
+                return (
+                  <div key={p.id} style={{ fontSize: "0.76rem" }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        marginBottom: 2,
+                      }}
+                    >
+                      <span style={{ fontWeight: 500, color: "#1e293b" }}>
+                        {p.shortLabel}
+                      </span>
+                      <span
+                        style={{
+                          fontVariantNumeric: "tabular-nums",
+                          display: "inline-flex",
+                          gap: 6,
+                        }}
+                      >
+                        <strong style={{ color: "#0f172a" }}>
+                          {s !== null ? s : "—"}
+                        </strong>
+                        <span
+                          style={{
+                            color: d.color,
+                            fontWeight: 600,
+                            minWidth: 28,
+                            textAlign: "right",
+                          }}
+                        >
+                          {d.text}
+                        </span>
+                      </span>
+                    </div>
+                    <div
+                      style={{
+                        height: 6,
+                        borderRadius: 999,
+                        background: "#e2e8f0",
+                        overflow: "hidden",
+                      }}
+                    >
+                      {s !== null && tone && (
+                        <div
+                          style={{
+                            width: `${Math.max(2, Math.min(100, s))}%`,
+                            height: "100%",
+                            borderRadius: 999,
+                            background: tone.bar,
+                          }}
+                        />
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Top 3 strengths */}
+            <div>
+              <div
+                style={{
+                  fontSize: "0.7rem",
+                  fontWeight: 700,
+                  textTransform: "uppercase",
+                  letterSpacing: "0.04em",
+                  color: "#64748b",
+                  marginBottom: 4,
+                }}
+              >
+                Tugevused
+              </div>
+              {activeInspection.topStrengths.length > 0 ? (
+                <ul
+                  style={{
+                    listStyle: "none",
+                    padding: 0,
+                    margin: 0,
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 3,
+                    fontSize: "0.76rem",
+                  }}
+                >
+                  {activeInspection.topStrengths.slice(0, 3).map((st) => (
+                    <li
+                      key={st.id}
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        color: "#166534",
+                        background: "#f0fdf4",
+                        padding: "3px 7px",
+                        borderRadius: 6,
+                      }}
+                    >
+                      <span>+ {st.title}</span>
+                      <strong style={{ fontVariantNumeric: "tabular-nums" }}>
+                        {Math.round(st.score)}
+                      </strong>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p style={{ fontSize: "0.75rem", color: "#64748b", margin: 0 }}>
+                  Üksikuid esiletõusvaid tugevusi ei leitud.
+                </p>
+              )}
+            </div>
+
+            {/* Regret / Hazard Warnings */}
+            <div>
+              <div
+                style={{
+                  fontSize: "0.7rem",
+                  fontWeight: 700,
+                  textTransform: "uppercase",
+                  letterSpacing: "0.04em",
+                  color: "#64748b",
+                  marginBottom: 4,
+                }}
+              >
+                Hoiatused
+              </div>
+              {activeInspection.regretFlags.length > 0 ? (
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+                  {activeInspection.regretFlags.map((flag) => {
+                    const severe = flag.score < 25;
+                    return (
+                      <span
+                        key={flag.id}
+                        style={{
+                          fontSize: "0.72rem",
+                          padding: "3px 7px",
+                          borderRadius: 6,
+                          background: severe ? "#fee2e2" : "#fef3c7",
+                          color: severe ? "#991b1b" : "#92400e",
+                          border: severe
+                            ? "1px solid #fecaca"
+                            : "1px solid #fde68a",
+                          fontWeight: 500,
+                        }}
+                      >
+                        ⚠ {flag.warning} ({Math.round(flag.score)})
+                      </span>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div
+                  style={{
+                    fontSize: "0.75rem",
+                    color: "#166534",
+                    background: "#f0fdf4",
+                    border: "1px solid #bbf7d0",
+                    borderRadius: 6,
+                    padding: "4px 8px",
+                  }}
+                >
+                  Suuri ohumärke ei leitud
+                </div>
+              )}
+            </div>
+
+            {/* Pin to Compare button */}
+            <button
+              type="button"
+              onClick={pinSelectedSpot}
+              disabled={isSelectedPinned || pinnedSpots.length >= MAX_PINNED}
+              style={{
+                padding: "7px 10px",
+                fontSize: "0.8rem",
+                fontWeight: 600,
+                borderRadius: 8,
+                border: "1px solid #15803d",
+                background:
+                  isSelectedPinned || pinnedSpots.length >= MAX_PINNED
+                    ? "#f1f5f9"
+                    : "#15803d",
+                color:
+                  isSelectedPinned || pinnedSpots.length >= MAX_PINNED
+                    ? "#64748b"
+                    : "#ffffff",
+                cursor:
+                  isSelectedPinned || pinnedSpots.length >= MAX_PINNED
+                    ? "default"
+                    : "pointer",
+              }}
+            >
+              {isSelectedPinned
+                ? "Kinnitatud võrdlusesse"
+                : pinnedSpots.length >= MAX_PINNED
+                  ? `Võrdlus täis (${MAX_PINNED}/${MAX_PINNED})`
+                  : `Kinnita võrdluseks (${pinnedSpots.length}/${MAX_PINNED})`}
+            </button>
+          </section>
+        )}
+
+        {/* Pinned Spots Side-by-Side Comparison Table */}
+        {resolvedPinned.length > 0 && (
+          <section
+            aria-label="Kinnitatud kohtade võrdlus"
+            style={{
+              position: "absolute",
+              bottom: 14,
+              right: 12,
+              maxWidth: "calc(100% - 260px)",
+              overflowX: "auto",
+              zIndex: 20,
+              background: "rgba(255, 255, 255, 0.97)",
+              border: "1px solid #e2e8f0",
+              borderRadius: 12,
+              padding: "10px 12px",
+              boxShadow: "0 8px 24px rgba(15, 23, 42, 0.16)",
+              backdropFilter: "blur(8px)",
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                marginBottom: 6,
+                gap: 12,
+              }}
+            >
+              <strong style={{ fontSize: "0.8rem", color: "#0f172a" }}>
+                Võrdlus ({resolvedPinned.length}/{MAX_PINNED})
+              </strong>
+              <button
+                type="button"
+                onClick={() => setPinnedSpots([])}
+                style={{
+                  padding: "2px 7px",
+                  fontSize: "0.72rem",
+                  borderRadius: 6,
+                  border: "1px solid #e2e8f0",
+                  background: "#f8fafc",
+                  color: "#475569",
+                }}
+              >
+                Tühjenda
+              </button>
+            </div>
+            <table
+              style={{
+                borderCollapse: "collapse",
+                fontSize: "0.73rem",
+                whiteSpace: "nowrap",
+              }}
+            >
+              <thead>
+                <tr style={{ borderBottom: "1px solid #e2e8f0", color: "#64748b" }}>
+                  <th style={{ textAlign: "left", padding: "3px 8px 4px 0" }}>
+                    Koht
+                  </th>
+                  <th style={{ textAlign: "right", padding: "3px 6px 4px" }}>
+                    Skoor
+                  </th>
+                  {DISCOVERY_PILLAR_DEFS.map((def) => (
+                    <th
+                      key={def.id}
+                      style={{ textAlign: "right", padding: "3px 6px 4px" }}
+                    >
+                      {def.shortLabel}
+                    </th>
+                  ))}
+                  <th style={{ padding: "3px 0 4px 4px" }} />
+                </tr>
+              </thead>
+              <tbody>
+                {resolvedPinned.map((spot) => {
+                  const tone = scoreTone(spot.data.score);
+                  return (
+                    <tr
+                      key={spot.id}
+                      style={{ borderBottom: "1px solid #f1f5f9" }}
+                    >
+                      <td style={{ padding: "4px 8px 4px 0" }}>
+                        <button
+                          type="button"
+                          onClick={() => flyToPinned(spot)}
+                          title="Lenda kaardil sellele kohale"
+                          style={{
+                            border: "none",
+                            background: "transparent",
+                            padding: 0,
+                            color: "#1d4ed8",
+                            fontWeight: 600,
+                            fontSize: "0.74rem",
+                            textAlign: "left",
+                            cursor: "pointer",
+                          }}
+                        >
+                          {spot.label}{" "}
+                          <span style={{ color: "#64748b", fontWeight: 400 }}>
+                            ({spot.lat.toFixed(3)}, {spot.lon.toFixed(3)})
+                          </span>
+                        </button>
+                      </td>
+                      <td
+                        style={{
+                          textAlign: "right",
+                          padding: "4px 6px",
+                          fontVariantNumeric: "tabular-nums",
+                        }}
+                      >
+                        <span
+                          style={{
+                            padding: "1px 6px",
+                            borderRadius: 6,
+                            background: tone.bg,
+                            color: tone.fg,
+                            fontWeight: 700,
+                          }}
+                        >
+                          {Math.round(spot.data.score)}
+                        </span>
+                      </td>
+                      {spot.data.pillars.map((p) => {
+                        const s = p.score !== null ? Math.round(p.score) : null;
+                        return (
+                          <td
+                            key={p.id}
+                            style={{
+                              textAlign: "right",
+                              padding: "4px 6px",
+                              fontVariantNumeric: "tabular-nums",
+                              color:
+                                s === null
+                                  ? "#94a3b8"
+                                  : s >= 65
+                                    ? "#15803d"
+                                    : s < 40
+                                      ? "#b91c1c"
+                                      : "#334155",
+                              fontWeight: s !== null && s >= 65 ? 600 : 400,
+                            }}
+                          >
+                            {s !== null ? s : "—"}
+                          </td>
+                        );
+                      })}
+                      <td style={{ padding: "4px 0 4px 4px" }}>
+                        <button
+                          type="button"
+                          aria-label={`Eemalda ${spot.label}`}
+                          onClick={() => removePinnedSpot(spot.id)}
+                          style={{
+                            padding: "1px 6px",
+                            fontSize: "0.75rem",
+                            borderRadius: 5,
+                            border: "1px solid #e2e8f0",
+                            background: "#f8fafc",
+                            color: "#64748b",
+                          }}
+                        >
+                          ×
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </section>
+        )}
+      </div>
+    </div>
   );
 }

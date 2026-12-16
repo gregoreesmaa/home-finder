@@ -889,7 +889,8 @@ export default function AggregatePage() {
         </details>
       )}
       <p>
-        <Link href="/">← Tagasi nimekirja</Link>
+        <Link href="/">← Tagasi avastuskaardile</Link>{" · "}
+        <Link href="/listings">Kuulutused</Link>
       </p>
     </main>
   );

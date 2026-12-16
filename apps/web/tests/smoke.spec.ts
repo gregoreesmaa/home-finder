@@ -1,12 +1,27 @@
 import { expect, test, type Page } from "@playwright/test";
 
+// Smoke: Tallinn Pearl Discovery Map on / renders heading, presets, and 7 pillar sliders.
+test("discovery map renders heading, presets, and 7 pillar sliders", async ({ page }) => {
+  await page.goto("/");
+
+  await expect(
+    page.getByRole("heading", { name: "Tallinna elukeskkonna avastuskaart" }),
+  ).toBeVisible();
+
+  const presetsSection = page.locator('section[aria-label="Profiilid"]');
+  await expect(presetsSection.getByRole("button")).toHaveCount(5);
+
+  const pillarsSection = page.locator('section[aria-label="7 elukeskkonna sammast"]');
+  await expect(pillarsSection.getByRole("slider")).toHaveCount(7);
+});
+
 // Smoke: ranked list renders best-to-worst and each sort mode
 // yields its distinct winner (see lib/mockListings.ts).
 // The API is force-unreachable here so the test deterministically exercises
 // the mock fallback (live backend data varies run to run; see below).
-test("homepage ranks best-to-worst in every sort mode", async ({ page }) => {
+test("listings page ranks best-to-worst in every sort mode", async ({ page }) => {
   await page.route("**/localhost:8000/**", (route) => route.abort());
-  await page.goto("/");
+  await page.goto("/listings");
 
   await expect(
     page.getByRole("heading", { name: "Kodud Eestis — parimast halvimani" }),
@@ -37,13 +52,13 @@ test("homepage ranks best-to-worst in every sort mode", async ({ page }) => {
 // out of the empty state (deterministic mock fallback).
 test("filters narrow the list and reset", async ({ page }) => {
   await page.route("**/localhost:8000/**", (route) => route.abort());
-  await page.goto("/?county=Harju+maakond");
+  await page.goto("/listings?county=Harju+maakond");
 
   await expect(page.getByText("Näitan 1 / 3 kuulutusest")).toBeVisible();
   await expect(page.locator("ol > li")).toHaveCount(1);
 
   // impossible combo -> empty state with reset
-  await page.goto("/?minLiv=101");
+  await page.goto("/listings?minLiv=101");
   await expect(page.getByText("Ükski kuulutus ei vasta filtritele.")).toBeVisible();
   await page.getByRole("button", { name: "Tühjenda filtrid" }).click();
   await expect(page.locator("ol > li")).toHaveCount(3);
@@ -52,7 +67,7 @@ test("filters narrow the list and reset", async ({ page }) => {
 // The map always labels its data source (live cells vs binned vs demo).
 test("map shows a data-source badge", async ({ page }) => {
   await page.route("**/localhost:8000/**", (route) => route.abort());
-  await page.goto("/");
+  await page.goto("/listings");
   await expect(page.getByText(/Andmeallikas:/)).toBeVisible();
 });
 
@@ -74,7 +89,7 @@ test.describe("seeded stack", () => {
 test("seeded stack renders live list plus heat cells", async ({ page }) => {
   await skipWithoutSeed(page);
 
-  await page.goto("/");
+  await page.goto("/listings");
   await expect(page.getByText(/Näitan \d+ \/ \d+ kuulutusest/)).toBeVisible();
   const mapSection = page.locator('section[aria-label="Piirkondade heatmap"]');
   await expect(mapSection.getByText(/reaalajas/)).toBeVisible();
@@ -100,7 +115,7 @@ test("panning the map never snaps the camera back", async ({ page }) => {
   test.slow(); // software WebGL + deck heatmap need room under parallel load
   await skipWithoutSeed(page);
 
-  await page.goto("/");
+  await page.goto("/listings");
   const mapSection = page.locator('section[aria-label="Piirkondade heatmap"]');
   // Settle the async cell load first: a layer swap mid-drag drops the gesture.
   await expect(mapSection.getByText(/reaalajas/)).toBeVisible();
@@ -135,7 +150,7 @@ test("panning the map never snaps the camera back", async ({ page }) => {
 // listing and show a photo, or an honest placeholder when unknown.
 test("cards link out and show photos or placeholders", async ({ page }) => {
   await page.route("**/localhost:8000/**", (route) => route.abort());
-  await page.goto("/");
+  await page.goto("/listings");
 
   const card = page.getByRole("article", { name: /Kotzebue 12, Tallinn/ });
   await expect(card.getByRole("img", { name: "Foto: Kotzebue 12, Tallinn" })).toBeVisible();
@@ -154,7 +169,7 @@ test("cards link out and show photos or placeholders", async ({ page }) => {
 // alone at 0% quality, and a ?poi= address renders travel-time badges.
 test("balance slider and POI badges re-score the list", async ({ page }) => {
   await page.route("**/localhost:8000/**", (route) => route.abort());
-  await page.goto("/");
+  await page.goto("/listings");
 
   await expect(page.locator("ol > li").first()).toContainText("Kotzebue 12, Tallinn");
   await page.getByLabel("Hinna ja kvaliteedi tasakaal").fill("0");
@@ -164,7 +179,7 @@ test("balance slider and POI badges re-score the list", async ({ page }) => {
     page.locator("ol > li").first().getByText(/Kaalutud \d+\/100/),
   ).toBeVisible();
 
-  await page.goto("/?poi=59.4372,24.7536,Töö");
+  await page.goto("/listings?poi=59.4372,24.7536,Töö");
   const card = page.getByRole("article", { name: /Kotzebue 12, Tallinn/ });
   await expect(card.getByText(/Töö · autoga ~0 min/)).toBeVisible();
 });
@@ -174,11 +189,13 @@ test("balance slider and POI badges re-score the list", async ({ page }) => {
 // map toggles, canvas — verified in the #84 walkthrough, no traps.)
 test("keyboard operates sort and map", async ({ page }) => {
   await page.route("**/localhost:8000/**", (route) => route.abort());
-  await page.goto("/");
+  await page.goto("/listings");
   await page.locator("ol > li").first().waitFor({ timeout: 30000 });
 
-  await page.keyboard.press("Tab");
-  await page.keyboard.press("Tab");
+  for (let i = 0; i < 8; i++) {
+    await page.keyboard.press("Tab");
+    if ((await page.locator(":focus").textContent())?.trim() === "Elamiskvaliteet") break;
+  }
   await expect(page.locator(":focus")).toHaveText("Elamiskvaliteet");
   await page.keyboard.press("Enter");
   await expect(page.locator(":focus")).toHaveAttribute("aria-pressed", "true");
@@ -199,8 +216,8 @@ test("keyboard operates sort and map", async ({ page }) => {
 // Live backend rendering: whatever the API serves (real import locally,
 // mocks where no API runs), the page must render ranked cards with prices.
 // This is environment-proof by design: no pinned winners, only structure.
-test("homepage renders backend listings with prices", async ({ page }) => {
-  await page.goto("/");
+test("listings page renders backend listings with prices", async ({ page }) => {
+  await page.goto("/listings");
 
   await expect(
     page.getByRole("heading", { name: "Kodud Eestis — parimast halvimani" }),

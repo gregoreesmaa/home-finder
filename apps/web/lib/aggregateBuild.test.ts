@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildStandardRasters,
   explainAggregateCell,
+  rasterizePolygonAreas,
   recombineCached,
   resampleStandardRaster,
   toCombineInputs,
@@ -274,5 +275,107 @@ describe("explainAggregateCell", () => {
         59.5,
       ),
     ).toBeNull();
+  });
+});
+
+describe("rasterizePolygonAreas", () => {
+  const grid = {
+    cols: 11,
+    rows: 11,
+    bbox: { minlon: 24.0, minlat: 59.0, maxlon: 25.0, maxlat: 60.0 },
+  };
+  const rect = (
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number,
+  ): [number, number][] => [
+    [x0, y0],
+    [x1, y0],
+    [x1, y1],
+    [x0, y1],
+    [x0, y0],
+  ];
+
+  it("fills outside cells with outsideScore and inside cells with polygon score", () => {
+    // Center square covering lon [24.25..24.75], lat [59.25..59.75]
+    // On an 11x11 fencepost grid over [24..25]x[59..60], cells are at 0.1 steps:
+    // inside = ix in 3..7 (24.3..24.7), iy in 3..7 (59.3..59.7).
+    const r = rasterizePolygonAreas(
+      [{ ring: rect(24.25, 59.25, 24.75, 59.75), score: 15 }],
+      grid,
+      100,
+      "min",
+    );
+    expect(conformsToGrid(r, grid)).toBe(true);
+    expect(r.bytes[0]).toBe(100); // corner (24.0, 59.0) outside
+    expect(r.bytes[5 * 11 + 5]).toBe(15); // center (24.5, 59.5) inside
+    expect(r.bytes[2 * 11 + 5]).toBe(100); // (24.5, 59.2) outside
+    expect(r.bytes[3 * 11 + 3]).toBe(15); // (24.3, 59.3) inside
+  });
+
+  it("applies min for overlapping hazards and max for overlapping positive zones", () => {
+    const outer = rect(24.15, 59.15, 24.85, 59.85);
+    const inner = rect(24.35, 59.35, 24.65, 59.65);
+
+    const hazard = rasterizePolygonAreas(
+      [
+        { ring: outer, score: 60 },
+        { ring: inner, score: 10 },
+      ],
+      grid,
+      90,
+      "min",
+    );
+    expect(hazard.bytes[0]).toBe(90); // outside both
+    expect(hazard.bytes[2 * 11 + 2]).toBe(60); // inside outer only (24.2, 59.2)
+    expect(hazard.bytes[5 * 11 + 5]).toBe(10); // inside both -> min(60, 10) = 10
+
+    const positive = rasterizePolygonAreas(
+      [
+        { ring: outer, score: 65 },
+        { ring: inner, score: 92 },
+      ],
+      grid,
+      20,
+      "max",
+    );
+    expect(positive.bytes[0]).toBe(20); // outside both
+    expect(positive.bytes[2 * 11 + 2]).toBe(65); // inside outer only
+    expect(positive.bytes[5 * 11 + 5]).toBe(92); // inside both -> max(65, 92) = 92
+  });
+
+  it("culls rings outside the grid bbox quickly (handles 6,600+ polygons interactively)", () => {
+    const tallinnGrid = {
+      cols: 200,
+      rows: 120,
+      bbox: { minlon: 24.55, minlat: 59.35, maxlon: 24.96, maxlat: 59.51 },
+    };
+    const areas: Array<{ ring: [number, number][]; score: number }> = [];
+    // 5,000 small polygons inside Tallinn + 2,000 completely outside bbox.
+    for (let i = 0; i < 5000; i++) {
+      const lon = 24.56 + ((i * 37) % 100) * 0.0038;
+      const lat = 59.36 + ((i * 53) % 100) * 0.0014;
+      areas.push({
+        ring: rect(lon, lat, lon + 0.003, lat + 0.0015),
+        score: i % 2 === 0 ? 40 : 20,
+      });
+    }
+    for (let i = 0; i < 2000; i++) {
+      areas.push({
+        ring: rect(26.0, 58.0, 26.1, 58.1),
+        score: 5,
+      });
+    }
+    const t0 = performance.now();
+    const r = rasterizePolygonAreas(areas, tallinnGrid, 90, "min");
+    const elapsed = performance.now() - t0;
+    expect(elapsed).toBeLessThan(500);
+    expect(conformsToGrid(r, tallinnGrid)).toBe(true);
+    // Out-of-bbox polygons (score 5) must never appear inside Tallinn.
+    expect(r.bytes.includes(5)).toBe(false);
+    // In-bbox polygons must have rasterized.
+    expect(r.bytes.includes(20)).toBe(true);
+    expect(r.bytes.includes(90)).toBe(true);
   });
 });

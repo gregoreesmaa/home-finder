@@ -4,7 +4,7 @@
 // — real observed values appear only in docs/p4_ookla.md. No network:
 // temp files only, never the real /tmp/hf-ookla tree.
 
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -118,6 +118,37 @@ describe("loadOoklaSnapshot", () => {
     expect(OOKLA_SNAPSHOT_NAME).toBe("ookla-tallinn-2026Q1.json");
     expect(ooklaCacheDir()).toContain("hf-ookla");
     expect(ooklaSnapshotPath()).toContain(OOKLA_SNAPSHOT_NAME);
+  });
+
+  it("checks snapshotDir/ookla before falling back to tmpdir when OOKLA_SNAPSHOT_PATH is unset", async () => {
+    const prevSnap = process.env.HF_SNAPSHOT_DIR;
+    const prevOokla = process.env.OOKLA_SNAPSHOT_PATH;
+    const dir = await mkdtemp(join(tmpdir(), "hf-snap-ookla-"));
+    dirs.push(dir);
+    try {
+      delete process.env.OOKLA_SNAPSHOT_PATH;
+      process.env.HF_SNAPSHOT_DIR = dir;
+      // Absent in snapshotDir -> falls back to tmpdir/hf-ookla.
+      expect(ooklaSnapshotPath()).toBe(join(ooklaCacheDir(), OOKLA_SNAPSHOT_NAME));
+
+      // Present in snapshotDir/ookla -> prefers snapshotDir copy.
+      const ooklaDir = join(dir, "ookla");
+      await mkdir(ooklaDir, { recursive: true });
+      const snapFile = join(ooklaDir, OOKLA_SNAPSHOT_NAME);
+      await writeFile(snapFile, JSON.stringify(syntheticExtract()));
+      expect(ooklaSnapshotPath()).toBe(snapFile);
+      const snap = await loadOoklaSnapshot();
+      expect(snap?.fixed).toHaveLength(3);
+
+      // Explicit OOKLA_SNAPSHOT_PATH still wins over snapshotDir.
+      process.env.OOKLA_SNAPSHOT_PATH = "/custom/ookla.json";
+      expect(ooklaSnapshotPath()).toBe("/custom/ookla.json");
+    } finally {
+      if (prevSnap === undefined) delete process.env.HF_SNAPSHOT_DIR;
+      else process.env.HF_SNAPSHOT_DIR = prevSnap;
+      if (prevOokla === undefined) delete process.env.OOKLA_SNAPSHOT_PATH;
+      else process.env.OOKLA_SNAPSHOT_PATH = prevOokla;
+    }
   });
 });
 
