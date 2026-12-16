@@ -22,6 +22,6 @@ export TOMTOM_API_KEY="$(cat "$POLE/state/tomtom.key")"
 OUT="$POLE/built/tomtom-sheds/table.json"
 trap 'rm -f "$OUT.tmp"' EXIT
 mkdir -p "$POLE/cache/tomtom-sheds" "$(dirname "$OUT")"
-python3 "$POLE/harvesters/batch_tomtom_isochrones.py" \
+PYTHONPATH="$POLE/dims" python3 "$POLE/harvesters/batch_tomtom_isochrones.py" \
   --pull --build --cache-dir "$POLE/cache/tomtom-sheds" > "$OUT.tmp"
 mv "$OUT.tmp" "$OUT"
