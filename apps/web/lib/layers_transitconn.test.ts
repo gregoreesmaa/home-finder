@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { LAYERS, bonusSpecFor, radiusKmFor } from "./layers";
 import {
-  TRANSITCONN_BONUS,
-  TRANSITCONN_DECAY,
+  TRANSITCONN_DECAY_KM,
   TRANSITCONN_LAYERS,
   TRANSITCONN_RASTER_FILE,
   isTransitconnLayerId,
+  transitconnBonusSpec,
 } from "./layers_transitconn";
 import { overlayColorFor, overlayLegendFor } from "./overlays";
 
@@ -18,8 +18,8 @@ describe("transitconn layer (#transitconn GTFS frequency x reach)", () => {
     expect(isTransitconnLayerId("parks")).toBe(false);
     expect(TRANSITCONN_LAYERS).toHaveLength(1);
     expect(TRANSITCONN_RASTER_FILE.transitconn).toBe("transitconn-walk-raster.json");
-    expect(bonusSpecFor("transitconn")).toEqual(TRANSITCONN_BONUS.transitconn);
-    expect(radiusKmFor("transitconn")).toBe(TRANSITCONN_DECAY.transitconn);
+    expect(bonusSpecFor("transitconn")).toEqual(transitconnBonusSpec("transitconn"));
+    expect(radiusKmFor("transitconn")).toBe(TRANSITCONN_DECAY_KM.transitconn);
   });
 
   it("exposes valid Estonian legend and overlay color", () => {
