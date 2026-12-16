@@ -181,17 +181,72 @@ def _is_closed(coords):
     return len(coords) > 1 and coords[0] == coords[-1]
 
 
-def read_fuel_points(snap):
-    """Flammable-vegetation ring points (derived-fuel.geojson).
+def ring_scan_cells(grid, ring):
+    """Cell ids whose centre falls strictly inside the ring (even-odd).
+
+    Scanline over the ring's row span: row/ring crossings sorted, cells
+    filled between pairs. Holes are not cut (conservative, documented).
+    """
+    lons = [p[0] for p in ring]
+    lats = [p[1] for p in ring]
+    minlon, minlat, _, _ = grid.bbox
+    ix0 = max(0, int((min(lons) - minlon) * LON_KM * 1000 / grid.step))
+    ix1 = min(grid.cols - 1, int((max(lons) - minlon) * LON_KM * 1000 / grid.step))
+    iy0 = max(0, int((min(lats) - minlat) * LAT_KM * 1000 / grid.step))
+    iy1 = min(grid.rows - 1, int((max(lats) - minlat) * LAT_KM * 1000 / grid.step))
+    cells = set()
+    n = len(ring)
+    for iy in range(iy0, iy1 + 1):
+        lat = minlat + (iy + 0.5) * grid.step / 1000 / LAT_KM
+        xs = []
+        for i in range(n):
+            x1, y1 = ring[i]
+            x2, y2 = ring[(i + 1) % n]
+            if (y1 > lat) != (y2 > lat):
+                xs.append(x1 + (lat - y1) / (y2 - y1) * (x2 - x1))
+        xs.sort()
+        for j in range(0, len(xs) - 1, 2):
+            xa, xb = xs[j], xs[j + 1]
+            # Cell centre strictly inside: first centre with clon > xa.
+            ka = max(ix0, int(math.floor((xa - minlon) * LON_KM * 1000
+                                         / grid.step - 0.5)) + 1)
+            kb = min(ix1, int(math.ceil((xb - minlon) * LON_KM * 1000
+                                        / grid.step - 0.5)) - 1)
+            for ix in range(ka, kb + 1):
+                cells.add(iy * grid.cols + ix)
+    return cells
+
+
+def cells_of_geoms(grid, rings, points, step_km=0.05):
+    """Source cells: polygon interiors (scanline) + densified edges + points."""
+    cells = set()
+    for ring in rings:
+        if len(ring) >= 4:
+            cells.update(ring_scan_cells(grid, ring))
+        closed = ring if _is_closed(ring) else list(ring) + [ring[0]]
+        for lon, lat in _densify_line(closed, step_km=step_km):
+            k = grid.cell_of(lon, lat)
+            if k is not None:
+                cells.add(k)
+    for lon, lat in points:
+        k = grid.cell_of(lon, lat)
+        if k is not None:
+            cells.add(k)
+    return cells
+
+
+def read_fuel_geoms(snap):
+    """Flammable-vegetation outer rings + edge/point samples (derived-fuel.geojson).
 
     Verified 2026-09-12: 20682 features = forest 4525 + wood 3625 +
     scrub 1652 + heath 171 MultiPolygon areas + their closed-way
     LineString twins + ~100 Points + ~600 untagged member objects.
-    Polygons yield stride-sampled outer-ring points (interior coverage
-    comes free: a distance field only needs the boundary). The keeper
-    takes fuel tags only — grassland/meadow/wetland/water features
-    pulled in by relation members are dropped, never scored.
-    Returns ([(lon, lat)], stats).
+    Polygons yield outer rings (for scanline interior fill + <=50 m
+    densified edge stamping) plus stride-sampled ring points for the
+    overlay/fallback list. The keeper takes fuel tags only —
+    grassland/meadow/wetland/water features pulled in by relation
+    members are dropped, never scored.
+    Returns ([[(lon, lat)]], [(lon, lat)], stats).
     """
     stats = {"forest": 0, "wood": 0, "scrub": 0, "heath": 0,
              "twins_dropped": 0, "untagged_dropped": 0}
@@ -199,6 +254,7 @@ def read_fuel_points(snap):
               encoding="utf-8") as f:
         d = json.load(f)
     feats = d["features"] if isinstance(d, dict) else d
+    rings = []
     pts = []
     for feat in feats:
         if not isinstance(feat, dict):
@@ -222,13 +278,14 @@ def read_fuel_points(snap):
         if gtype == "Point":
             pts.append((coords[0], coords[1]))
             stats[key] += 1
-        elif gtype == "MultiPolygon":
-            for poly in coords:
-                if not poly:
-                    continue
-                ring = poly[0]
-                pts.extend((c[0], c[1])
-                           for c in ring[:: max(1, len(ring) // 50)])
+        elif gtype in ("Polygon", "MultiPolygon"):
+            outer_rings = [coords[0]] if gtype == "Polygon" \
+                else [poly[0] for poly in coords if poly and poly[0]]
+            for ring in outer_rings:
+                co = [(c[0], c[1]) for c in ring]
+                if len(co) >= 4:
+                    rings.append(co)
+                pts.extend(co[:: max(1, len(co) // 50)])
             stats[key] += 1
         elif gtype == "LineString":
             co = [(c[0], c[1]) for c in coords]
@@ -239,6 +296,12 @@ def read_fuel_points(snap):
             stats[key] += 1
         else:
             stats["untagged_dropped"] += 1
+    return rings, pts, stats
+
+
+def read_fuel_points(snap):
+    """Flammable-vegetation ring/edge points (backwards-compatible wrapper)."""
+    _rings, pts, stats = read_fuel_geoms(snap)
     return pts, stats
 
 
@@ -370,14 +433,15 @@ def write_points(outdir, layer, points):
 
 
 def build_all(snap, grid):
-    """Source points -> per-layer byte masters. Returns ({layer: bytes}, pts)."""
+    """Source geoms -> per-layer byte masters. Returns ({layer: bytes}, pts)."""
     t0 = time.time()
     print("wildfire: reading derived-fuel.geojson...", flush=True)
-    fuel_pts, fuel_stats = read_fuel_points(snap)
-    print("wildfire=%s raw_pts=%d" % (fuel_stats, len(fuel_pts)), flush=True)
+    fuel_rings, fuel_pts, fuel_stats = read_fuel_geoms(snap)
+    print("wildfire=%s rings=%d raw_pts=%d" % (
+        fuel_stats, len(fuel_rings), len(fuel_pts)), flush=True)
 
     print("dijkstra: wildfire...", flush=True)
-    d_fuel = dijkstra_km(grid, cells_of_points(grid, fuel_pts))
+    d_fuel = dijkstra_km(grid, cells_of_geoms(grid, fuel_rings, fuel_pts))
     print("fields ready (%.1fs)" % (time.time() - t0), flush=True)
 
     out = {}

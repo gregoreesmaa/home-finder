@@ -849,6 +849,17 @@ export function overlayColorFor(layer: LayerId): string {
     // test).
     case "outage":
       return "#e65100";
+    // GENV-HOOK (#124): environmental-exposure proxy markers (distinct-color test).
+    case "vibration":
+      return "#b91c4a";
+    case "lowspec":
+      return "#6b2d5c";
+    case "flightcorr":
+      return "#0284a8";
+    case "darksky":
+      return "#1b1f3b";
+    case "coolisland":
+      return "#2a9d8f";
   }
 }
 
@@ -1503,6 +1514,17 @@ export function overlayLegendFor(layer: LayerId): string {
     // layers_p4_outage.ts).
     case "outage":
       return "Elektrikatkestused (P4-009 vaatluspunkt 5 min aknast + 28 pv ajalugu) · Tallinna rida ≤15 km (hinnang 30/55/70/80, lagi 80 — punkt on viimane vaatlus (5 min aken, 5-min tõmme), ajalugu on 28 päeva vaatlusaken: rikke-/plaaniliste vaatlusarv, MITTE garantii; seisu näitab rikkekaart)";
+    // GENV-HOOK (#124): environmental-exposure proxy legends (halves from layers_genv.ts GENV_CAL).
+    case "vibration":
+      return "Raudtee ja rasketeed · kauguse-hinnang (vibratsiooniproksi, poolkaugus 300 m, mõõdetud vibratsioon puudub)";
+    case "lowspec":
+      return "Rasketeed, raudtee, tööstus, tuulikud ja karjäärid · kauguse-hinnang (madalsagedusliku müra proksi, poolkaugus 500 m, sagedusspektrit mõõdetud pole)";
+    case "flightcorr":
+      return "Lennurajad ja teljed (±8 km) · kauguse-hinnang (lennukoridori proksi, poolkaugus 1500 m / mururada 400 m, hooajalisus teadmata)";
+    case "darksky":
+      return "Valgusallikad (lit=yes + tänavalambid) · PÖÖRATUD tihedus-hinnang (pime taevas proksi, küllastus 120, VIIRS-satelliit puudub)";
+    case "coolisland":
+      return "Hooned ja teedevõrk + haljasboonus · PÖÖRATUD tihedus-hinnang (kuumasaare proksi, küllastus 120, termokaart puudub)";
   }
 }
 

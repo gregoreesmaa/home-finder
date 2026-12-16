@@ -128,7 +128,25 @@ def test_read_leaf_points(tmp_path):
     pts, stats = G.read_leaf_points(p)
     assert stats["drops"] == 2
     assert stats["dropped"] == 2
-    assert len(pts) >= 2
+    assert len(pts) == 2
+    assert abs(pts[1][0] - 24.751) < 1e-9
+    assert abs(pts[1][1] - 59.441) < 1e-9
+
+
+def test_polygon_emits_single_bbox_centroid(tmp_path):
+    # A 12-vertex jäätmejaam polygon must emit ONE bbox centroid, not 12
+    # vertices that would blow up the half=1 count kernel.
+    ring = [[24.75 + i * 0.0002, 59.44] for i in range(6)] + \
+           [[24.751 - i * 0.0002, 59.442] for i in range(6)] + [[24.75, 59.44]]
+    p = write_geojson(str(tmp_path / "waste.geojson"), [
+        poly(ring, {"amenity": "recycling", "recycling_type": "centre",
+                     "recycling:green_waste": "yes"}),
+    ])
+    pts, stats = G.read_compost_points(p)
+    assert stats["stations"] == 1
+    assert len(pts) == 1
+    assert abs(pts[0][0] - 24.7505) < 1e-9
+    assert abs(pts[0][1] - 59.441) < 1e-9
 
 
 def test_area_score_saturates_like_viewshed():

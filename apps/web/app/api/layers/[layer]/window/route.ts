@@ -57,5 +57,9 @@ export async function GET(
   if (!win) {
     return NextResponse.json({ error: `no ${def.id} raster window` }, { status: 500 });
   }
-  return NextResponse.json(win);
+  return NextResponse.json(win, {
+    headers: {
+      "Cache-Control": "public, max-age=300, stale-while-revalidate=3600",
+    },
+  });
 }

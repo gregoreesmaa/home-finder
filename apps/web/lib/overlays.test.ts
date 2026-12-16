@@ -153,7 +153,8 @@ describe("overlay legend + colors", () => {
     // BUSMESH-HOOK (#769): +3 transfer-node window layers (159 + 3 = 162).
     // SHED-HOOK (#763) + DATEX-HOOK (#763) + INCIDENTS-HOOK (#763): +4 sheds +6 datex +1 incidents (162 + 11 = 173).
     // CARFRICTION-HOOK (#829): +1 carfriction restriction-friction layer (173 + 1 = 174).
-    expect(ids).toHaveLength(174);
+    // GENV-HOOK (#124): +5 environmental-exposure proxy layers (174 + 5 = 179).
+    expect(ids).toHaveLength(179);
     for (const id of ids) {
       const legend = overlayLegendFor(id);
       expect(legend.length).toBeGreaterThan(10);
@@ -409,6 +410,14 @@ describe("overlay legend + colors", () => {
     // flat-60 thinness (see OHUSEIRE_EDGES_M).
     expect(overlayLegendFor("ohuseire")).toContain("Rahu / Liivalaia / Õismäe");
     expect(overlayLegendFor("ohuseire")).toContain("2+ jaama 70 ainult skooris");
+    // GENV-HOOK (#124): environmental-exposure proxy legends carry halves + proksi/hinnang.
+    expect(overlayLegendFor("vibration")).toContain("300 m");
+    expect(overlayLegendFor("vibration")).toContain("proksi");
+    expect(overlayLegendFor("lowspec")).toContain("500 m");
+    expect(overlayLegendFor("flightcorr")).toContain("1500 m");
+    expect(overlayLegendFor("flightcorr")).toContain("hooajalisus teadmata");
+    expect(overlayLegendFor("darksky")).toContain("120");
+    expect(overlayLegendFor("coolisland")).toContain("120");
   });
 
   it("gives every layer a distinct marker color", () => {
@@ -470,7 +479,8 @@ describe("overlay legend + colors", () => {
     // BUSMESH-HOOK (#769): +3 window-graded transfer-node colors (159 + 3 = 162).
     // SHED-HOOK (#763) + DATEX-HOOK (#763) + INCIDENTS-HOOK (#763): +11 distinct marker colors (162 + 11 = 173).
     // CARFRICTION-HOOK (#829): +1 carfriction barrier-concrete marker (173 + 1 = 174).
-    expect(seen.size).toBe(174); // SILLY (#711): 142 shipped + silly x12 = 154.
+    // GENV-HOOK (#124): +5 environmental-exposure proxy markers (174 + 5 = 179).
+    expect(seen.size).toBe(179); // SILLY (#711): 142 shipped + silly x12 = 154.
     for (const c of seen) expect(c).toMatch(/^#[0-9a-f]{6}$/);
   });
 });

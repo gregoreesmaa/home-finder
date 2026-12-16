@@ -191,6 +191,25 @@ import { loadOoklaSnapshot, ooklaPointsIn } from "../../../../lib/server/ookla";
 
 export const dynamic = "force-dynamic";
 
+const SNAPSHOT_CACHE_CONTROL = "public, max-age=300, stale-while-revalidate=3600";
+const DYNAMIC_CACHE_CONTROL = "public, max-age=60, stale-while-revalidate=300";
+
+function jsonLayer(
+  body: { provenance: string; [key: string]: unknown },
+  opts?: { live?: boolean },
+): NextResponse {
+  let cacheControl: string | undefined;
+  if (body.provenance === "live" || body.provenance === "cache") {
+    cacheControl = DYNAMIC_CACHE_CONTROL;
+  } else if (body.provenance === "snapshot") {
+    cacheControl = opts?.live ? DYNAMIC_CACHE_CONTROL : SNAPSHOT_CACHE_CONTROL;
+  }
+  return NextResponse.json(
+    body,
+    cacheControl ? { headers: { "Cache-Control": cacheControl } } : undefined,
+  );
+}
+
 function parseBBox(url: URL): BBoxLike | null {
   const nums = ["minlon", "minlat", "maxlon", "maxlat"].map((k) =>
     Number(url.searchParams.get(k)),
@@ -251,7 +270,7 @@ export async function GET(
     }
     const points = senscomPointsIn(snap, bbox);
     const age = snap.fetched ? Date.parse(snap.fetched) : NaN;
-    return NextResponse.json({
+    return jsonLayer({
       points,
       provenance: points.length > 0 ? "snapshot" : "empty",
       ageMs: Number.isFinite(age) ? Date.now() - age : null,
@@ -268,7 +287,7 @@ export async function GET(
     // Vintage midnight parses in SERVER-LOCAL time (no Z suffix): the
     // vintage is a local calendar date (harvest 2026-09-14 00:04 EEST),
     // and a UTC-midnight parse goes negative before 03:00 UTC.
-    return NextResponse.json({
+    return jsonLayer({
       points,
       provenance: points.length > 0 ? "snapshot" : "empty",
       ageMs: Date.now() - Date.parse(`${TERVISE_VINTAGE}T00:00:00`),
@@ -283,7 +302,7 @@ export async function GET(
   // honestly-empty.
   if (isViirsLayerId(def.id)) {
     const points = viirsPointsIn(VIIRS_CELLS, padBBox(bbox, 0.04, 0.08));
-    return NextResponse.json({
+    return jsonLayer({
       points,
       provenance: points.length > 0 ? "snapshot" : "empty",
       ageMs: Date.now() - Date.parse(`${VIIRS_VINTAGE}-01-01T00:00:00`),
@@ -298,7 +317,7 @@ export async function GET(
   if (isFloodLayerId(def.id)) {
 
     const { distance } = await loadLayerRaster(def.id);
-    return NextResponse.json({
+    return jsonLayer({
       points: [],
       provenance: "snapshot",
       ageMs: Date.now() - SNAPSHOT_AS_OF_MS,
@@ -314,7 +333,7 @@ export async function GET(
   if (isEelisLayerId(def.id)) {
 
     const { distance } = await loadLayerRaster(def.id);
-    return NextResponse.json({
+    return jsonLayer({
       points: [],
       provenance: "snapshot",
       ageMs: Date.now() - SNAPSHOT_AS_OF_MS,
@@ -329,7 +348,7 @@ export async function GET(
   // def (empty fallbackPoints, pinned by test).
   if (isMaaParcelLayerId(def.id)) {
     const { distance } = await loadLayerRaster(def.id);
-    return NextResponse.json({
+    return jsonLayer({
       points: [],
       provenance: "snapshot",
       ageMs: Date.now() - SNAPSHOT_AS_OF_MS,
@@ -344,7 +363,7 @@ export async function GET(
   // layer def (empty fallbackPoints, pinned by test).
   if (isSevesoLayerId(def.id)) {
     const { distance } = await loadLayerRaster(def.id);
-    return NextResponse.json({
+    return jsonLayer({
       points: [],
       provenance: "snapshot",
       ageMs: Date.now() - SNAPSHOT_AS_OF_MS,
@@ -359,7 +378,7 @@ export async function GET(
   // layer defs (empty fallbackPoints, pinned by test).
   if (isDelayLayerId(def.id)) {
     const { distance } = await loadLayerRaster(def.id);
-    return NextResponse.json({
+    return jsonLayer({
       points: [],
       provenance: "snapshot",
       ageMs: Date.now() - SNAPSHOT_AS_OF_MS,
@@ -374,7 +393,7 @@ export async function GET(
   // refused by the layer def (empty fallbackPoints, pinned by test).
   if (isStatelandLayerId(def.id)) {
     const { distance } = await loadLayerRaster(def.id);
-    return NextResponse.json({
+    return jsonLayer({
       points: [],
       provenance: "snapshot",
       ageMs: Date.now() - SNAPSHOT_AS_OF_MS,
@@ -389,7 +408,7 @@ export async function GET(
   // layer def (empty fallbackPoints, pinned by test).
   if (isSoilLayerId(def.id)) {
     const { distance } = await loadLayerRaster(def.id);
-    return NextResponse.json({
+    return jsonLayer({
       points: [],
       provenance: "snapshot",
       ageMs: Date.now() - SNAPSHOT_AS_OF_MS,
@@ -404,7 +423,7 @@ export async function GET(
   // layer def (empty fallbackPoints, pinned by test).
   if (isQuarryLayerId(def.id)) {
     const { distance } = await loadLayerRaster(def.id);
-    return NextResponse.json({
+    return jsonLayer({
       points: [],
       provenance: "snapshot",
       ageMs: Date.now() - SNAPSHOT_AS_OF_MS,
@@ -419,7 +438,7 @@ export async function GET(
   // layer def (empty fallbackPoints, pinned by test).
   if (isMaaparandusLayerId(def.id)) {
     const { distance } = await loadLayerRaster(def.id);
-    return NextResponse.json({
+    return jsonLayer({
       points: [],
       provenance: "snapshot",
       ageMs: Date.now() - SNAPSHOT_AS_OF_MS,
@@ -434,7 +453,7 @@ export async function GET(
   // layer def (empty fallbackPoints, pinned by test).
   if (isEtakLayerId(def.id)) {
     const { distance } = await loadLayerRaster(def.id);
-    return NextResponse.json({
+    return jsonLayer({
       points: [],
       provenance: "snapshot",
       ageMs: Date.now() - SNAPSHOT_AS_OF_MS,
@@ -449,7 +468,7 @@ export async function GET(
   // layer def (empty fallbackPoints, pinned by test).
   if (isReliefLayerId(def.id)) {
     const { distance } = await loadLayerRaster(def.id);
-    return NextResponse.json({
+    return jsonLayer({
       points: [],
       provenance: "snapshot",
       ageMs: Date.now() - SNAPSHOT_AS_OF_MS,
@@ -464,7 +483,7 @@ export async function GET(
   // layer def (empty fallbackPoints, pinned by test).
   if (isCanopyLayerId(def.id)) {
     const { distance } = await loadLayerRaster(def.id);
-    return NextResponse.json({
+    return jsonLayer({
       points: [],
       provenance: "snapshot",
       ageMs: Date.now() - SNAPSHOT_AS_OF_MS,
@@ -479,7 +498,7 @@ export async function GET(
   // layer def (empty fallbackPoints, pinned by test).
   if (isBuildingsLayerId(def.id)) {
     const { distance } = await loadLayerRaster(def.id);
-    return NextResponse.json({
+    return jsonLayer({
       points: [],
       provenance: "snapshot",
       ageMs: Date.now() - SNAPSHOT_AS_OF_MS,
@@ -494,7 +513,7 @@ export async function GET(
   // layer def (empty fallbackPoints, pinned by test).
   if (isDensityLayerId(def.id)) {
     const { distance } = await loadLayerRaster(def.id);
-    return NextResponse.json({
+    return jsonLayer({
       points: [],
       provenance: "snapshot",
       ageMs: Date.now() - SNAPSHOT_AS_OF_MS,
@@ -510,7 +529,7 @@ export async function GET(
   // (empty fallbackPoints, pinned by test).
   if (isForestLayerId(def.id)) {
     const { distance } = await loadLayerRaster(def.id);
-    return NextResponse.json({
+    return jsonLayer({
       points: [],
       provenance: "snapshot",
       ageMs: Date.now() - SNAPSHOT_AS_OF_MS,
@@ -524,7 +543,7 @@ export async function GET(
   if (isHarbourLayerId(def.id)) {
     const { ports } = await loadHarbourAreas(snapshotDir());
     const points = harbourPointsIn(ports, bbox);
-    return NextResponse.json({
+    return jsonLayer({
       points,
       provenance: points.length > 0 ? "snapshot" : "empty",
       ageMs: Date.now() - Date.parse(`${HARBOUR_VINTAGE}-01-01T00:00:00`),
@@ -546,7 +565,7 @@ export async function GET(
   // (empty fallbackPoints, pinned by test).
   if (isKpoLayerId(def.id)) {
     const { distance } = await loadLayerRaster(def.id);
-    return NextResponse.json({
+    return jsonLayer({
       points: [],
       provenance: "snapshot",
       ageMs: Date.now() - SNAPSHOT_AS_OF_MS,
@@ -555,7 +574,7 @@ export async function GET(
   }
   if (isNoiseLayerId(def.id)) {
     const { distance } = await loadLayerRaster(def.id);
-    return NextResponse.json({
+    return jsonLayer({
       points: [],
       provenance: "snapshot",
       ageMs: Date.now() - SNAPSHOT_AS_OF_MS,
@@ -574,7 +593,7 @@ export async function GET(
       return NextResponse.json({ error: "no ookla snapshot data" }, { status: 500 });
     }
     const points = ooklaPointsIn(snap, def.id === "ookla_fixed" ? "fixed" : "mobile", bbox);
-    return NextResponse.json({
+    return jsonLayer({
       points,
       provenance: points.length > 0 ? "snapshot" : "empty",
       ageMs: null,
@@ -604,12 +623,15 @@ export async function GET(
     const reliability = relPole
       ? outageReliabilityFromBody(relPole.table, Date.now())
       : null;
-    return NextResponse.json({
-      points,
-      provenance: points.length > 0 ? "snapshot" : "empty",
-      ageMs: Date.now() - Date.parse(snap.pulledAt),
-      reliability,
-    });
+    return jsonLayer(
+      {
+        points,
+        provenance: points.length > 0 ? "snapshot" : "empty",
+        ageMs: Date.now() - Date.parse(snap.pulledAt),
+        reliability,
+      },
+      { live: true },
+    );
   }
   // SHED-HOOK (#763): sheds are polygons-only (zero points — the
   // /sheds/areas operator-cache fills carry the data). Answer
@@ -626,11 +648,14 @@ export async function GET(
     if (!snap) {
       return NextResponse.json({ points: [], provenance: "empty", ageMs: null });
     }
-    return NextResponse.json({
-      points: [],
-      provenance: "snapshot",
-      ageMs: Date.now() - snap.builtAtMs,
-    });
+    return jsonLayer(
+      {
+        points: [],
+        provenance: "snapshot",
+        ageMs: Date.now() - snap.builtAtMs,
+      },
+      { live: true },
+    );
   }
   // DATEX-HOOK (#763): DATEX points come from pole live tables with
   // per-feed TTLs enforced HERE at serve time (stale reads 500 ->
@@ -648,11 +673,14 @@ export async function GET(
         p.lon >= bbox.minlon && p.lon <= bbox.maxlon &&
         p.lat >= bbox.minlat && p.lat <= bbox.maxlat,
     );
-    return NextResponse.json({
-      points: inView,
-      provenance: inView.length > 0 ? "snapshot" : "empty",
-      ageMs: Date.now() - pole.builtAtMs,
-    });
+    return jsonLayer(
+      {
+        points: inView,
+        provenance: inView.length > 0 ? "snapshot" : "empty",
+        ageMs: Date.now() - pole.builtAtMs,
+      },
+      { live: true },
+    );
   }
   // INCIDENTS-HOOK (#763; pole-first #782): incident points come
   // from the pole live table first (server-side, no-store, 6h TTL
@@ -684,12 +712,15 @@ export async function GET(
           p.lat >= bbox.minlat && p.lat <= bbox.maxlat,
       )
       .map((p) => ({ lat: p.lat, lon: p.lon }));
-    return NextResponse.json({
-      points: inView,
-      provenance: stale ? "stale" : inView.length > 0 ? "snapshot" : "empty",
-      ageMs,
-      source: usePole ? "pole" : "cache",
-    });
+    return jsonLayer(
+      {
+        points: inView,
+        provenance: stale ? "stale" : inView.length > 0 ? "snapshot" : "empty",
+        ageMs,
+        source: usePole ? "pole" : "cache",
+      },
+      { live: true },
+    );
   }
   // ACCBLACK-HOOK (#490, reopen #522): projected blackspot points come
   // from the snapshot sidecar (accblack/accblack-points.json, built
@@ -705,7 +736,7 @@ export async function GET(
           p.lat >= bbox.minlat && p.lat <= bbox.maxlat,
       )
       .map((p) => ({ lat: p.lat, lon: p.lon }));
-    return NextResponse.json({
+    return jsonLayer({
       points,
       provenance: points.length > 0 ? "snapshot" : "empty",
       ageMs: null,
@@ -734,7 +765,7 @@ export async function GET(
   if (isSportLayerId(def.id)) {
     const all = await loadSportPoints(snapshotDir());
     const points: LayerPoint[] = sportPointsIn(all, sportSliceFor(def.id), bbox);
-    return NextResponse.json({
+    return jsonLayer({
       points,
       provenance: points.length > 0 ? "snapshot" : "empty",
       ageMs: Date.now() - Date.parse(`${SPORT_VINTAGE}T00:00:00`),
@@ -749,7 +780,7 @@ export async function GET(
   if (isEhisLayerId(def.id)) {
     const all = await loadEhisPoints(snapshotDir());
     const points: LayerPoint[] = ehisPointsIn(all, ehisSliceFor(def.id), bbox);
-    return NextResponse.json({
+    return jsonLayer({
       points,
       provenance: points.length > 0 ? "snapshot" : "empty",
       ageMs: Date.now() - Date.parse(`${EHIS_VINTAGE}T00:00:00`),
@@ -764,7 +795,7 @@ export async function GET(
   if (isMedreLayerId(def.id)) {
     const all = await loadMedrePoints(snapshotDir());
     const points: LayerPoint[] = medrePointsIn(all, medreSliceFor(def.id), bbox);
-    return NextResponse.json({
+    return jsonLayer({
       points,
       provenance: points.length > 0 ? "snapshot" : "empty",
       ageMs: Date.now() - Date.parse(`${MEDRE_VINTAGE}T00:00:00`),
@@ -778,7 +809,7 @@ export async function GET(
   if (isOhuseireLayerId(def.id)) {
     const all = await loadOhuseirePoints(snapshotDir());
     const points: LayerPoint[] = ohuseirePointsIn(all, padBBox(bbox, 0.03, 0.06));
-    return NextResponse.json({
+    return jsonLayer({
       points,
       provenance: points.length > 0 ? "snapshot" : "empty",
       ageMs: Date.now() - Date.parse(`${OHUSEIRE_VINTAGE}T00:00:00`),
@@ -794,7 +825,7 @@ export async function GET(
   if (isKliimaLayerId(def.id)) {
     const points: LayerPoint[] = kliimaPointsIn(
       KLIIMA_CELLS, kliimaSliceFor(def.id), padBBox(bbox, 0.8, 1.4));
-    return NextResponse.json({
+    return jsonLayer({
       points,
       provenance: points.length > 0 ? "snapshot" : "empty",
       ageMs: Date.now() - Date.parse(`${KLIIMA_VINTAGE}T00:00:00`),
@@ -807,7 +838,7 @@ export async function GET(
   if (isPoiLayerId(def.id)) {
     const all = await loadPoiPoints(snapshotDir());
     const points: LayerPoint[] = poiPointsIn(all, poiSliceFor(def.id), bbox);
-    return NextResponse.json({
+    return jsonLayer({
       points,
       provenance: points.length > 0 ? "snapshot" : "empty",
       ageMs: Date.now() - Date.parse(`${POI_VINTAGE}T00:00:00`),
@@ -824,7 +855,7 @@ export async function GET(
     const all = await loadFixitPoints(snapshotDir());
     const points: LayerPoint[] = fixitPointsIn(all, bbox, Date.now(),
                                                FIXIT_WINDOW_DAYS);
-    return NextResponse.json({
+    return jsonLayer({
       points,
       provenance: points.length > 0 ? "snapshot" : "empty",
       ageMs: Date.now() - Date.parse(`${FIXIT_VINTAGE}T00:00:00`),
@@ -840,7 +871,7 @@ export async function GET(
   if (isSillyLayerId(def.id)) {
     const all = await loadSillyPoints(snapshotDir());
     const points: LayerPoint[] = sillyPointsIn(all, bbox, def.id);
-    return NextResponse.json({
+    return jsonLayer({
       points,
       provenance: points.length > 0 ? "snapshot" : "empty",
       ageMs: Date.now() - Date.parse(`${SILLY_VINTAGE}T00:00:00`),
@@ -863,7 +894,7 @@ export async function GET(
     if (points.length === 0 && !raster) {
       return NextResponse.json({ error: `no ${def.id} snapshot data` }, { status: 500 });
     }
-    return NextResponse.json({
+    return jsonLayer({
       points,
       provenance: "snapshot",
       ageMs: Date.now() - SNAPSHOT_AS_OF_MS,

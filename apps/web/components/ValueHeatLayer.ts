@@ -95,6 +95,8 @@ export class ValueHeatLayer implements CustomLayerInterface {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     this.tex = tex;
+    this.texCols = 0;
+    this.texRows = 0;
   }
 
   /** Upload a fresh field; empty data clears the map (honest gaps). */
@@ -141,9 +143,13 @@ export class ValueHeatLayer implements CustomLayerInterface {
     }
     gl.bindTexture(gl.TEXTURE_2D, this.tex);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, cols, rows, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
-    this.texCols = cols;
-    this.texRows = rows;
+    if (cols === this.texCols && rows === this.texRows) {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, cols, rows, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, cols, rows, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+      this.texCols = cols;
+      this.texRows = rows;
+    }
     this.gridBox = bbox;
     this.hasData = true;
   }
@@ -196,6 +202,8 @@ export class ValueHeatLayer implements CustomLayerInterface {
     this.map = null;
     this.gl = null;
     this.tex = null;
+    this.texCols = 0;
+    this.texRows = 0;
     this.prog = null;
     this.hasData = false;
   }

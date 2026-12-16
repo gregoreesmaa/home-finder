@@ -194,6 +194,8 @@ def test_viewshed_kernel_scores_near_high_far_unknown(tmp_path):
     assert vals[k] >= 50  # on the viewpoint reads protected-green
     desert = g.cell_of(lon0 + 1500.0 / 1000 / G.LON_KM, lat0)
     assert vals[desert] == 255  # desert stays honestly unknown
+    # Null cutoff below 3: outer rings must stay 255 instead of stamping 0-2.
+    assert all(v == 255 or v >= 3 for v in vals)
 
 
 def test_score_distance_endpoints():

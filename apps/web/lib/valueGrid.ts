@@ -16,6 +16,25 @@ export interface GridInput {
 const SIGMA_CELLS = 1.5;
 const COVER_EPS = 1e-6;
 
+function gridSigmaCells(
+  bbox: BBoxLike,
+  cols: number,
+  rows: number,
+  sigmaKm: number,
+): { spanLon: number; spanLat: number; sigmaX: number; sigmaY: number } {
+  const spanLon = bbox.maxlon - bbox.minlon;
+  const spanLat = bbox.maxlat - bbox.minlat;
+  const midLat = ((bbox.minlat + bbox.maxlat) / 2) * (Math.PI / 180);
+  const kmPerCellX = (spanLon * 111.32 * Math.cos(midLat)) / cols || 1;
+  const kmPerCellY = (spanLat * 110.57) / rows || 1;
+  return {
+    spanLon,
+    spanLat,
+    sigmaX: Math.max(0.4, sigmaKm / kmPerCellX),
+    sigmaY: Math.max(0.4, sigmaKm / kmPerCellY),
+  };
+}
+
 /**
  * Gaussian weight splat with a true-kilometer sigma (anisotropic cells):
  * returns Σw per node — the agglomeration substrate (extras = Σw − 1).
@@ -27,7 +46,51 @@ export function splatWeights(
   rows: number,
   sigmaKm: number,
 ): Float64Array {
-  return splatBoth(points, bbox, cols, rows, sigmaKm, () => 1, 3).weights;
+  const weights = new Float64Array(cols * rows);
+  if (points.length === 0 || cols <= 0 || rows <= 0) return weights;
+  const { spanLon, spanLat, sigmaX, sigmaY } = gridSigmaCells(bbox, cols, rows, sigmaKm);
+  if (spanLon === 0 || spanLat === 0) return weights;
+
+  const radiusX = Math.max(1, Math.ceil(3 * sigmaX));
+  const radiusY = Math.max(1, Math.ceil(3 * sigmaY));
+  const invSpanLon = (cols - 1) / spanLon;
+  const invSpanLat = (rows - 1) / spanLat;
+  const negHalfInvSigmaX2 = -0.5 / (sigmaX * sigmaX);
+  const negHalfInvSigmaY2 = -0.5 / (sigmaY * sigmaY);
+  const wxBuf = new Float64Array(radiusX * 2 + 3);
+  const minLon = bbox.minlon;
+  const minLat = bbox.minlat;
+  const colsM1 = cols - 1;
+  const rowsM1 = rows - 1;
+
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i];
+    if (!Number.isFinite(p.lon) || !Number.isFinite(p.lat)) continue;
+    const nx = (p.lon - minLon) * invSpanLon;
+    const ny = (p.lat - minLat) * invSpanLat;
+    const x0 = Math.max(0, Math.floor(nx - radiusX));
+    const x1 = Math.min(colsM1, Math.ceil(nx + radiusX));
+    if (x0 > x1) continue;
+    const y0 = Math.max(0, Math.floor(ny - radiusY));
+    const y1 = Math.min(rowsM1, Math.ceil(ny + radiusY));
+    if (y0 > y1) continue;
+
+    // Separable Gaussian: exp(-0.5*(dx^2 + dy^2)) = exp(-0.5*dy^2) * exp(-0.5*dx^2).
+    const xLen = x1 - x0 + 1;
+    for (let j = 0; j < xLen; j++) {
+      const dx = x0 + j - nx;
+      wxBuf[j] = Math.exp(dx * dx * negHalfInvSigmaX2);
+    }
+    for (let iy = y0; iy <= y1; iy++) {
+      const dy = iy - ny;
+      const wy = Math.exp(dy * dy * negHalfInvSigmaY2);
+      const rowOffset = iy * cols + x0;
+      for (let j = 0; j < xLen; j++) {
+        weights[rowOffset + j] += wy * wxBuf[j];
+      }
+    }
+  }
+  return weights;
 }
 
 /**
@@ -45,42 +108,52 @@ export function splatValues(
   valueOf: (p: { lon: number; lat: number }) => number,
   radiusSigma = 3,
 ): Float64Array {
-  return splatBoth(points, bbox, cols, rows, sigmaKm, valueOf, radiusSigma).values;
-}
+  const values = new Float64Array(cols * rows);
+  if (points.length === 0 || cols <= 0 || rows <= 0) return values;
+  const { spanLon, spanLat, sigmaX, sigmaY } = gridSigmaCells(bbox, cols, rows, sigmaKm);
+  if (spanLon === 0 || spanLat === 0) return values;
 
-function splatBoth(
-  points: { lon: number; lat: number }[],
-  bbox: BBoxLike,
-  cols: number,
-  rows: number,
-  sigmaKm: number,
-  valueOf: (p: { lon: number; lat: number }) => number,
-  radiusSigma: number,
-): { values: Float64Array; weights: Float64Array } {
-  const spanLon = bbox.maxlon - bbox.minlon;
-  const spanLat = bbox.maxlat - bbox.minlat;
-  const midLat = ((bbox.minlat + bbox.maxlat) / 2) * (Math.PI / 180);
-  const kmPerCellX = ((spanLon * 111.32 * Math.cos(midLat)) / cols) || 1;
-  const kmPerCellY = ((spanLat * 110.57) / rows) || 1;
-  const nodes: { x: number; y: number; v: number }[] = [];
-  for (const p of points) {
+  const radiusX = Math.max(1, Math.ceil(radiusSigma * sigmaX));
+  const radiusY = Math.max(1, Math.ceil(radiusSigma * sigmaY));
+  const invSpanLon = (cols - 1) / spanLon;
+  const invSpanLat = (rows - 1) / spanLat;
+  const negHalfInvSigmaX2 = -0.5 / (sigmaX * sigmaX);
+  const negHalfInvSigmaY2 = -0.5 / (sigmaY * sigmaY);
+  const wxBuf = new Float64Array(radiusX * 2 + 3);
+  const minLon = bbox.minlon;
+  const minLat = bbox.minlat;
+  const colsM1 = cols - 1;
+  const rowsM1 = rows - 1;
+
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i];
     if (!Number.isFinite(p.lon) || !Number.isFinite(p.lat)) continue;
     const v = valueOf(p);
     if (!Number.isFinite(v) || v === 0) continue;
-    nodes.push({
-      x: ((p.lon - bbox.minlon) / spanLon) * (cols - 1),
-      y: ((p.lat - bbox.minlat) / spanLat) * (rows - 1),
-      v,
-    });
+    const nx = (p.lon - minLon) * invSpanLon;
+    const ny = (p.lat - minLat) * invSpanLat;
+    const x0 = Math.max(0, Math.floor(nx - radiusX));
+    const x1 = Math.min(colsM1, Math.ceil(nx + radiusX));
+    if (x0 > x1) continue;
+    const y0 = Math.max(0, Math.floor(ny - radiusY));
+    const y1 = Math.min(rowsM1, Math.ceil(ny + radiusY));
+    if (y0 > y1) continue;
+
+    const xLen = x1 - x0 + 1;
+    for (let j = 0; j < xLen; j++) {
+      const dx = x0 + j - nx;
+      wxBuf[j] = Math.exp(dx * dx * negHalfInvSigmaX2);
+    }
+    for (let iy = y0; iy <= y1; iy++) {
+      const dy = iy - ny;
+      const wyV = Math.exp(dy * dy * negHalfInvSigmaY2) * v;
+      const rowOffset = iy * cols + x0;
+      for (let j = 0; j < xLen; j++) {
+        values[rowOffset + j] += wyV * wxBuf[j];
+      }
+    }
   }
-  return splat(
-    nodes,
-    cols,
-    rows,
-    Math.max(0.4, sigmaKm / kmPerCellX),
-    Math.max(0.4, sigmaKm / kmPerCellY),
-    radiusSigma,
-  );
+  return values;
 }
 
 export interface ValueGrid {
@@ -106,21 +179,42 @@ function splat(
 ): { values: Float64Array; weights: Float64Array } {
   const values = new Float64Array(cols * rows);
   const weights = new Float64Array(cols * rows);
+  if (nodes.length === 0 || cols <= 0 || rows <= 0) return { values, weights };
   const radiusX = Math.max(1, Math.ceil(radiusSigma * sigmaX));
   const radiusY = Math.max(1, Math.ceil(radiusSigma * sigmaY));
-  for (const n of nodes) {
-    const x0 = Math.max(0, Math.floor(n.x - radiusX));
-    const x1 = Math.min(cols - 1, Math.ceil(n.x + radiusX));
-    const y0 = Math.max(0, Math.floor(n.y - radiusY));
-    const y1 = Math.min(rows - 1, Math.ceil(n.y + radiusY));
+  const negHalfInvSigmaX2 = -0.5 / (sigmaX * sigmaX);
+  const negHalfInvSigmaY2 = -0.5 / (sigmaY * sigmaY);
+  const wxBuf = new Float64Array(radiusX * 2 + 3);
+  const colsM1 = cols - 1;
+  const rowsM1 = rows - 1;
+
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i];
+    const nx = n.x;
+    const ny = n.y;
+    const nv = n.v;
+    const x0 = Math.max(0, Math.floor(nx - radiusX));
+    const x1 = Math.min(colsM1, Math.ceil(nx + radiusX));
+    if (x0 > x1) continue;
+    const y0 = Math.max(0, Math.floor(ny - radiusY));
+    const y1 = Math.min(rowsM1, Math.ceil(ny + radiusY));
+    if (y0 > y1) continue;
+
+    const xLen = x1 - x0 + 1;
+    for (let j = 0; j < xLen; j++) {
+      const dx = x0 + j - nx;
+      wxBuf[j] = Math.exp(dx * dx * negHalfInvSigmaX2);
+    }
     for (let iy = y0; iy <= y1; iy++) {
-      for (let ix = x0; ix <= x1; ix++) {
-        const dx = (ix - n.x) / sigmaX;
-        const dy = (iy - n.y) / sigmaY;
-        const w = Math.exp(-(dx * dx + dy * dy) / 2);
-        const k = iy * cols + ix;
-        values[k] += w * n.v;
-        weights[k] += w;
+      const dy = iy - ny;
+      const wy = Math.exp(dy * dy * negHalfInvSigmaY2);
+      const wyV = wy * nv;
+      const rowOffset = iy * cols + x0;
+      for (let j = 0; j < xLen; j++) {
+        const wx = wxBuf[j];
+        const k = rowOffset + j;
+        values[k] += wyV * wx;
+        weights[k] += wy * wx;
       }
     }
   }
@@ -186,43 +280,68 @@ export function sampleBilinear(
   const y1 = Math.min(rows - 1, y0 + 1);
   const fx = gx - x0;
   const fy = gy - y0;
+  const fx0 = 1 - fx;
+  const fy0 = 1 - fy;
+  const row0 = y0 * cols;
+  const row1 = y1 * cols;
   let swv = 0;
   let sw = 0;
   let cov = 0;
-  const corners: [number, number, number][] = [
-    [x0, y0, (1 - fx) * (1 - fy)],
-    [x1, y0, fx * (1 - fy)],
-    [x0, y1, (1 - fx) * fy],
-    [x1, y1, fx * fy],
-  ];
-  for (const [ix, iy, f] of corners) {
-    const w = grid.weights[iy * cols + ix];
-    if (w <= COVER_EPS) continue;
-    swv += f * grid.values[iy * cols + ix];
+
+  let idx = row0 + x0;
+  let w = grid.weights[idx];
+  if (w > COVER_EPS) {
+    const f = fx0 * fy0;
+    swv += f * grid.values[idx];
     sw += f * w;
-    cov += f * Math.min(1, w);
+    cov += f * (w < 1 ? w : 1);
   }
+  idx = row0 + x1;
+  w = grid.weights[idx];
+  if (w > COVER_EPS) {
+    const f = fx * fy0;
+    swv += f * grid.values[idx];
+    sw += f * w;
+    cov += f * (w < 1 ? w : 1);
+  }
+  idx = row1 + x0;
+  w = grid.weights[idx];
+  if (w > COVER_EPS) {
+    const f = fx0 * fy;
+    swv += f * grid.values[idx];
+    sw += f * w;
+    cov += f * (w < 1 ? w : 1);
+  }
+  idx = row1 + x1;
+  w = grid.weights[idx];
+  if (w > COVER_EPS) {
+    const f = fx * fy;
+    swv += f * grid.values[idx];
+    sw += f * w;
+    cov += f * (w < 1 ? w : 1);
+  }
+
   if (sw <= COVER_EPS) return null;
   return { value: swv / sw, coverage: cov };
 }
 
 /** Byte RGBA texture upload: LUT color + coverage alpha (0 = no data). */
 export function gridToRgba(grid: ValueGrid): Uint8ClampedArray {
-  const out = new Uint8ClampedArray(grid.cols * grid.rows * 4);
-  for (let iy = 0; iy < grid.rows; iy++) {
-    for (let ix = 0; ix < grid.cols; ix++) {
-      const k = (iy * grid.cols + ix) * 4;
-      const v = grid.valueAt(ix, iy);
-      if (v === null) {
-        out[k + 3] = 0;
-        continue;
-      }
-      const [r, g, b] = colorForValue(v);
-      out[k] = r;
-      out[k + 1] = g;
-      out[k + 2] = b;
-      out[k + 3] = Math.round(grid.coverageAt(ix, iy) * 255);
+  const n = grid.cols * grid.rows;
+  const out = new Uint8ClampedArray(n * 4);
+  const { values, weights } = grid;
+  for (let k = 0; k < n; k++) {
+    const w = weights[k];
+    const o = k * 4;
+    if (w <= COVER_EPS) {
+      out[o + 3] = 0;
+      continue;
     }
+    const [r, g, b] = colorForValue(values[k] / w);
+    out[o] = r;
+    out[o + 1] = g;
+    out[o + 2] = b;
+    out[o + 3] = Math.round((w < 1 ? w : 1) * 255);
   }
   return out;
 }

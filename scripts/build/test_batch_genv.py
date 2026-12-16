@@ -172,6 +172,34 @@ def test_nature_cells_on_fixtures(tmp_path):
     assert g.cell_of(24.755, 59.437) in cells
 
 
+def test_lowspec_extra_points_wired(tmp_path):
+    snap = _snap_dir(tmp_path)
+    # Without the optional 4 extra files, reader gracefully returns empty.
+    pts0, st0 = E.read_lowspec_extra_points(snap)
+    assert pts0 == [] and st0 == {}
+    g = E.Grid([24.74, 59.43, 24.77, 59.44], 75.0)
+    vals_before, _ = E.build_lowspec(snap, g)
+    k = g.cell_of(24.755, 59.435)
+    assert vals_before[k] > 50
+    # Add the 4 extra source files with a wind turbine right on (24.755, 59.435).
+    osm = tmp_path / "osm"
+    (osm / "derived-wind.geojson").write_text(json.dumps({
+        "type": "FeatureCollection", "features": [
+            {"type": "Feature",
+             "properties": {"power": "generator", "generator:source": "wind"},
+             "geometry": {"type": "Point", "coordinates": [24.755, 59.435]}},
+        ]}), encoding="utf-8")
+    empty_fc = json.dumps({"type": "FeatureCollection", "features": []})
+    for fn in ("derived-quarry.geojson", "derived-motorsport.geojson",
+               "derived-range.geojson"):
+        (osm / fn).write_text(empty_fc, encoding="utf-8")
+    pts1, st1 = E.read_lowspec_extra_points(snap)
+    assert len(pts1) == 1 and st1["wind"]["kept"] == 1
+    vals_after, all_pts = E.build_lowspec(snap, g)
+    assert vals_after[k] == 0  # exposed right on the turbine
+    assert (24.755, 59.435) in all_pts
+
+
 def test_wire_doc_shape():
     g = tiny_grid()
     vals = bytes([50] * (g.cols * g.rows))

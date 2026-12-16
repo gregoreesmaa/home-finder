@@ -162,3 +162,33 @@ def test_ts_cal_matches_py_cal():
     assert flat["agrifield"]["sigma"] == py["agrifield"]["sigma"]
     assert flat["wildcorr"]["halfM"] == py["wildcorr"]["half_m"]
     assert flat["wildcorr"]["sigma"] == py["wildcorr"]["sigma"]
+
+
+def test_wildcorr_min_area_filter_and_interior_fill(tmp_path):
+    osm = tmp_path / "osm"
+    osm.mkdir()
+    # Tiny ~40m x 40m urban grove (~1600 m2 < 10_000 m2) must be dropped;
+    # Large ~500m x 500m wood (~250_000 m2 >= 10_000 m2) must be kept & interior filled.
+    g = tiny_grid(n=9, step=75.0)
+    lon0, lat0 = g.center_of(1 * g.cols + 1)
+    lon1, lat1 = g.center_of(7 * g.cols + 7)
+    (osm / "derived-habitat.geojson").write_text(json.dumps({
+        "type": "FeatureCollection", "features": [
+            {"type": "Feature", "properties": {"natural": "wood"},
+             "geometry": {"type": "Polygon", "coordinates": [[
+                 [24.745, 59.435], [24.7457, 59.435], [24.7457, 59.43536],
+                 [24.745, 59.43536], [24.745, 59.435]]]}},
+            {"type": "Feature", "properties": {"natural": "wood"},
+             "geometry": {"type": "MultiPolygon", "coordinates": [[[
+                 [lon0, lat0], [lon1, lat0], [lon1, lat1],
+                 [lon0, lat1], [lon0, lat0]]]]}},
+        ]}), encoding="utf-8")
+    rings, pts, stats = G.read_habitat_geoms(str(tmp_path))
+    assert stats["wood"] == 1
+    assert stats["dropped_small"] == 1
+    assert len(rings) == 1
+    cells = G.cells_of_geoms(g, rings, pts)
+    center = 4 * g.cols + 4
+    assert center in cells
+    d = G.dijkstra_km(g, cells)
+    assert G.score_distance(d, G.G07D_CAL["wildcorr"]["half_m"])[center] == 0

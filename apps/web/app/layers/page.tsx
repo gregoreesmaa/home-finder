@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { ValueHeatMap } from "../../components/ValueHeatMap";
 import { ESTONIA_BBOX } from "../../lib/heatmap";
@@ -282,6 +282,20 @@ import {
   type HarbourAreas,
 } from "../../lib/layers_p4_harbour";
 
+const EMPTY_POINTS: LayerPoint[] = [];
+
+/** Wrap fetch so an effect's AbortController cancels in-flight downloads on layer/view switch. */
+function fetchWithSignal(signal: AbortSignal): typeof fetch {
+  return (input, init) => fetch(input, { ...init, signal });
+}
+
+function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === "AbortError") ||
+    (err instanceof Error && err.name === "AbortError")
+  );
+}
+
 /** Viewport bbox rounded for fetch stability (matches server key rounding). */
 function sameView(a: BBoxLike, b: BBoxLike): boolean {
   return (
@@ -343,21 +357,27 @@ export default function LayersPage() {
 
   useEffect(() => {
     let cancelled = false;
+    const controller = new AbortController();
+    const signalFetch = fetchWithSignal(controller.signal);
     // Stale-while-revalidate: keep showing the previous field while the
     // new view loads, so pans never flash an empty map. Sequenced: a slow
     // earlier response can never clobber a newer one, and server-side demo
     // points never replace real data already on screen.
     const id = ++requestRef.current;
-    const fresh = () => !cancelled && id === requestRef.current;
+    const fresh = () => !cancelled && !controller.signal.aborted && id === requestRef.current;
     setLoading(true);
     setRefreshFailed(false);
     // Score window (8x raster) rides alongside the points; whichever is
     // fresh wins the render, failures fall back to the points splat.
-    fetchWindow(layer, view).then((doc) => {
-      if (!fresh()) return;
-      setRaster(doc);
-    });
-    fetchLayerPoints(layer, view)
+    fetchWindow(layer, view, signalFetch)
+      .then((doc) => {
+        if (!fresh()) return;
+        setRaster(doc);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || isAbortError(err)) return;
+      });
+    fetchLayerPoints(layer, view, signalFetch)
       .then((res) => {
         if (!fresh()) return;
         // PAASTE-HOOK (#493): paaste is honest-empty — its fetch NEVER
@@ -409,8 +429,8 @@ export default function LayersPage() {
         hasDataRef.current = true;
         setLoading(false);
       })
-      .catch(() => {
-        if (!fresh()) return;
+      .catch((err) => {
+        if (controller.signal.aborted || isAbortError(err) || !fresh()) return;
         setLoading(false);
         // PAASTE-HOOK (#493): same honest-empty state on transport
         // error (see above) — never another layer's stale points,
@@ -437,6 +457,7 @@ export default function LayersPage() {
       });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [layer, view]);
 
@@ -469,11 +490,17 @@ export default function LayersPage() {
       setEelisAreas(null);
       return;
     }
-    fetchEelisAreas().then((areas) => {
-      if (!cancelled) setEelisAreas(areas);
-    });
+    const controller = new AbortController();
+    fetchEelisAreas(fetchWithSignal(controller.signal))
+      .then((areas) => {
+        if (!cancelled && !controller.signal.aborted) setEelisAreas(areas);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || isAbortError(err)) return;
+      });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [layer]);
 
@@ -489,11 +516,17 @@ export default function LayersPage() {
       setSevesoAreas(null);
       return;
     }
-    fetchSevesoAreas().then((areas) => {
-      if (!cancelled) setSevesoAreas(areas);
-    });
+    const controller = new AbortController();
+    fetchSevesoAreas(fetchWithSignal(controller.signal))
+      .then((areas) => {
+        if (!cancelled && !controller.signal.aborted) setSevesoAreas(areas);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || isAbortError(err)) return;
+      });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [layer]);
 
@@ -509,11 +542,17 @@ export default function LayersPage() {
       setStatelandAreas(null);
       return;
     }
-    fetchStatelandAreas().then((areas) => {
-      if (!cancelled) setStatelandAreas(areas);
-    });
+    const controller = new AbortController();
+    fetchStatelandAreas(fetchWithSignal(controller.signal))
+      .then((areas) => {
+        if (!cancelled && !controller.signal.aborted) setStatelandAreas(areas);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || isAbortError(err)) return;
+      });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [layer]);
 
@@ -529,11 +568,17 @@ export default function LayersPage() {
       setQuarryAreas(null);
       return;
     }
-    fetchQuarryAreas().then((areas) => {
-      if (!cancelled) setQuarryAreas(areas);
-    });
+    const controller = new AbortController();
+    fetchQuarryAreas(fetchWithSignal(controller.signal))
+      .then((areas) => {
+        if (!cancelled && !controller.signal.aborted) setQuarryAreas(areas);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || isAbortError(err)) return;
+      });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [layer]);
 
@@ -551,13 +596,19 @@ export default function LayersPage() {
       setSoilNote(null);
       return;
     }
-    fetchSoilAreas(view).then((res) => {
-      if (cancelled) return;
-      setSoilAreas(res ? res.areas : null);
-      setSoilNote(res ? res.note : null);
-    });
+    const controller = new AbortController();
+    fetchSoilAreas(view, fetchWithSignal(controller.signal))
+      .then((res) => {
+        if (cancelled || controller.signal.aborted) return;
+        setSoilAreas(res ? res.areas : null);
+        setSoilNote(res ? res.note : null);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || isAbortError(err)) return;
+      });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [layer, view]);
 
@@ -573,11 +624,17 @@ export default function LayersPage() {
       setMaaparandusAreas(null);
       return;
     }
-    fetchMaaparandusAreas().then((areas) => {
-      if (!cancelled) setMaaparandusAreas(areas);
-    });
+    const controller = new AbortController();
+    fetchMaaparandusAreas(fetchWithSignal(controller.signal))
+      .then((areas) => {
+        if (!cancelled && !controller.signal.aborted) setMaaparandusAreas(areas);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || isAbortError(err)) return;
+      });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [layer]);
 
@@ -597,13 +654,19 @@ export default function LayersPage() {
       setEtakNote(null);
       return;
     }
-    fetchEtakAreas(view).then((res) => {
-      if (cancelled) return;
-      setEtakAreas(res ? res.areas : null);
-      setEtakNote(res ? res.note : null);
-    });
+    const controller = new AbortController();
+    fetchEtakAreas(view, fetchWithSignal(controller.signal))
+      .then((res) => {
+        if (cancelled || controller.signal.aborted) return;
+        setEtakAreas(res ? res.areas : null);
+        setEtakNote(res ? res.note : null);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || isAbortError(err)) return;
+      });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [layer, view]);
 
@@ -619,11 +682,17 @@ export default function LayersPage() {
       setReliefTint(null);
       return;
     }
-    fetchReliefTint().then((grid) => {
-      if (!cancelled) setReliefTint(grid);
-    });
+    const controller = new AbortController();
+    fetchReliefTint(fetchWithSignal(controller.signal))
+      .then((grid) => {
+        if (!cancelled && !controller.signal.aborted) setReliefTint(grid);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || isAbortError(err)) return;
+      });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [layer]);
 
@@ -639,11 +708,17 @@ export default function LayersPage() {
       setCanopyTint(null);
       return;
     }
-    fetchCanopyTint().then((grid) => {
-      if (!cancelled) setCanopyTint(grid);
-    });
+    const controller = new AbortController();
+    fetchCanopyTint(fetchWithSignal(controller.signal))
+      .then((grid) => {
+        if (!cancelled && !controller.signal.aborted) setCanopyTint(grid);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || isAbortError(err)) return;
+      });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [layer]);
 
@@ -659,11 +734,17 @@ export default function LayersPage() {
       setBuildingsTint(null);
       return;
     }
-    fetchBuildingsTint().then((grid) => {
-      if (!cancelled) setBuildingsTint(grid);
-    });
+    const controller = new AbortController();
+    fetchBuildingsTint(fetchWithSignal(controller.signal))
+      .then((grid) => {
+        if (!cancelled && !controller.signal.aborted) setBuildingsTint(grid);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || isAbortError(err)) return;
+      });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [layer]);
 
@@ -679,11 +760,17 @@ export default function LayersPage() {
       setDensityAreas(null);
       return;
     }
-    fetchDensityAreas().then((areas) => {
-      if (!cancelled) setDensityAreas(areas);
-    });
+    const controller = new AbortController();
+    fetchDensityAreas(fetchWithSignal(controller.signal))
+      .then((areas) => {
+        if (!cancelled && !controller.signal.aborted) setDensityAreas(areas);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || isAbortError(err)) return;
+      });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [layer]);
 
@@ -700,11 +787,17 @@ export default function LayersPage() {
       setForestAreas(null);
       return;
     }
-    fetchForestAreas().then((areas) => {
-      if (!cancelled) setForestAreas(areas);
-    });
+    const controller = new AbortController();
+    fetchForestAreas(fetchWithSignal(controller.signal))
+      .then((areas) => {
+        if (!cancelled && !controller.signal.aborted) setForestAreas(areas);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || isAbortError(err)) return;
+      });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [layer]);
 
@@ -740,25 +833,38 @@ export default function LayersPage() {
       setHarbourAreas(null);
       return;
     }
-    fetchHarbourAreas().then((areas) => {
-      if (!cancelled) setHarbourAreas(areas);
-    });
+    const controller = new AbortController();
+    fetchHarbourAreas(fetchWithSignal(controller.signal))
+      .then((areas) => {
+        if (!cancelled && !controller.signal.aborted) setHarbourAreas(areas);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || isAbortError(err)) return;
+      });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [layer]);
   const harbourCells = harbourAreas?.cells ?? null;
+  const harbourPorts = harbourAreas?.ports ?? null;
   useEffect(() => {
     let cancelled = false;
     if (!isNoisePolygonOnlyLayer(layer)) {
       setNoiseAreas(null);
       return;
     }
-    fetchNoiseAreas().then((areas) => {
-      if (!cancelled) setNoiseAreas(areas);
-    });
+    const controller = new AbortController();
+    fetchNoiseAreas(fetchWithSignal(controller.signal))
+      .then((areas) => {
+        if (!cancelled && !controller.signal.aborted) setNoiseAreas(areas);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || isAbortError(err)) return;
+      });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [layer]);
   useEffect(() => {
@@ -768,11 +874,17 @@ export default function LayersPage() {
       setKpoAreas(null);
       return;
     }
-    fetchKpoAreas().then((areas) => {
-      if (!cancelled) setKpoAreas(areas);
-    });
+    const controller = new AbortController();
+    fetchKpoAreas(fetchWithSignal(controller.signal))
+      .then((areas) => {
+        if (!cancelled && !controller.signal.aborted) setKpoAreas(areas);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || isAbortError(err)) return;
+      });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [layer]);
 
@@ -783,11 +895,17 @@ export default function LayersPage() {
       setDelayAreas(null);
       return;
     }
-    fetchDelayAreas().then((areas) => {
-      if (!cancelled) setDelayAreas(areas);
-    });
+    const controller = new AbortController();
+    fetchDelayAreas(fetchWithSignal(controller.signal))
+      .then((areas) => {
+        if (!cancelled && !controller.signal.aborted) setDelayAreas(areas);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || isAbortError(err)) return;
+      });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [layer]);
 
@@ -800,11 +918,17 @@ export default function LayersPage() {
       setOutlines(null);
       return;
     }
-    fetchParkAreas().then((areas) => {
-      if (!cancelled) setOutlines(areas);
-    });
+    const controller = new AbortController();
+    fetchParkAreas(fetchWithSignal(controller.signal))
+      .then((areas) => {
+        if (!cancelled && !controller.signal.aborted) setOutlines(areas);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || isAbortError(err)) return;
+      });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [layer]);
 
@@ -819,11 +943,17 @@ export default function LayersPage() {
       setFloodAreas(null);
       return;
     }
-    fetchFloodAreas().then((areas) => {
-      if (!cancelled) setFloodAreas(areas);
-    });
+    const controller = new AbortController();
+    fetchFloodAreas(fetchWithSignal(controller.signal))
+      .then((areas) => {
+        if (!cancelled && !controller.signal.aborted) setFloodAreas(areas);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || isAbortError(err)) return;
+      });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [layer]);
 
@@ -838,11 +968,17 @@ export default function LayersPage() {
       setShedAreas(null);
       return;
     }
-    fetchShedAreas(layer).then((areas) => {
-      if (!cancelled) setShedAreas(areas);
-    });
+    const controller = new AbortController();
+    fetchShedAreas(layer, fetchWithSignal(controller.signal))
+      .then((areas) => {
+        if (!cancelled && !controller.signal.aborted) setShedAreas(areas);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || isAbortError(err)) return;
+      });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [layer]);
 
@@ -862,22 +998,33 @@ export default function LayersPage() {
       setMaaWindow(null);
       return;
     }
-    fetchMaaParcelCoverage().then((coverage) => {
-      if (cancelled) return;
-      if (!coverage) {
-        // Honest fallback: parcels unknown, boundary still drawn from
-        // the baked window (never faked parcels).
-        fetchMaaParcelAreas().then((areas) => {
-          if (!cancelled) setMaaAreas(areas);
-        });
-        setMaaWindow([...MAAPARCEL_SAMPLE_BBOX]);
-        return;
-      }
-      setMaaAreas(coverage.parcels);
-      setMaaWindow(coverage.bbox ?? [...MAAPARCEL_SAMPLE_BBOX]);
-    });
+    const controller = new AbortController();
+    const signalFetch = fetchWithSignal(controller.signal);
+    fetchMaaParcelCoverage(signalFetch)
+      .then((coverage) => {
+        if (cancelled || controller.signal.aborted) return;
+        if (!coverage) {
+          // Honest fallback: parcels unknown, boundary still drawn from
+          // the baked window (never faked parcels).
+          fetchMaaParcelAreas(signalFetch)
+            .then((areas) => {
+              if (!cancelled && !controller.signal.aborted) setMaaAreas(areas);
+            })
+            .catch((err) => {
+              if (controller.signal.aborted || isAbortError(err)) return;
+            });
+          setMaaWindow([...MAAPARCEL_SAMPLE_BBOX]);
+          return;
+        }
+        setMaaAreas(coverage.parcels);
+        setMaaWindow(coverage.bbox ?? [...MAAPARCEL_SAMPLE_BBOX]);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || isAbortError(err)) return;
+      });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [layer]);
   // PLANKTPR-HOOK (#492): designated-use fills (planktpr layer only):
@@ -892,24 +1039,30 @@ export default function LayersPage() {
       setUsePolygons(null);
       return;
     }
-    fetchPlanktprAreas().then((areas) => {
-      if (cancelled) return;
-      if (!areas) {
-        setUsePolygons(null);
-        return;
-      }
-      const fills: UseFillPolygon[] = [];
-      for (const a of areas) {
-        if (!planktprIsTallinn(a.kov)) continue;
-        if (planktprFold(a.stage) !== PLANKTPR_DECREE_STAGE) continue;
-        const color = planktprColorForUse(a.use);
-        if (!color) continue;
-        fills.push({ rings: a.rings, color });
-      }
-      setUsePolygons(fills);
-    });
+    const controller = new AbortController();
+    fetchPlanktprAreas(fetchWithSignal(controller.signal))
+      .then((areas) => {
+        if (cancelled || controller.signal.aborted) return;
+        if (!areas) {
+          setUsePolygons(null);
+          return;
+        }
+        const fills: UseFillPolygon[] = [];
+        for (const a of areas) {
+          if (!planktprIsTallinn(a.kov)) continue;
+          if (planktprFold(a.stage) !== PLANKTPR_DECREE_STAGE) continue;
+          const color = planktprColorForUse(a.use);
+          if (!color) continue;
+          fills.push({ rings: a.rings, color });
+        }
+        setUsePolygons(fills);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || isAbortError(err)) return;
+      });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [layer]);
 
@@ -924,11 +1077,17 @@ export default function LayersPage() {
       setGraphPoints(null);
       return;
     }
-    fetchGraphOverlay(layer, view).then((pts) => {
-      if (!cancelled) setGraphPoints(pts);
-    });
+    const controller = new AbortController();
+    fetchGraphOverlay(layer, view, undefined, fetchWithSignal(controller.signal))
+      .then((pts) => {
+        if (!cancelled && !controller.signal.aborted) setGraphPoints(pts);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || isAbortError(err)) return;
+      });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [layer, view]);
 
@@ -938,21 +1097,71 @@ export default function LayersPage() {
   // EELIS-HOOK (#488): this layer's polygons (the shared sidecar carries
   // all three kinds; each layer paints only its own).
   const eelisKind = eelisKindForLayer(layer);
-  const eelisOverlay: EelisArea[] | null =
-    eelisKind === null ? null : eelisAreasForKind(eelisAreas, eelisKind);
-  const pointOverlay: OverlayPoint[] | null =
-    // FLOOD-HOOK (#487): floodzone paints polygons, never point markers.
-    // MAAPARCEL-HOOK (#491): maaparcel paints polygons, never point markers.
-    // EELIS-HOOK (#488): eelis layers paint polygons, never point markers.
-    // SEVESO-HOOK (#613): seveso paints polygons, never point markers.
-    // QUARRY-HOOK (#614): quarry paints polygons, never point markers.
-    // SOIL-HOOK (#617): soil paints polygons, never point markers.
-    // ETAK-HOOK (#618): etak paints polygons, never point markers.
-    layer === "parks" || isPolygonOnlyLayer(layer) || isPolygonOnlyMaaLayer(layer) || isEelisPolygonOnlyLayer(layer) || isSevesoPolygonOnlyLayer(layer) || isStatelandPolygonOnlyLayer(layer) || isQuarryPolygonOnlyLayer(layer) || isMaaparandusPolygonOnlyLayer(layer) || isSoilPolygonOnlyLayer(layer) || isEtakPolygonOnlyLayer(layer) || isReliefTasteOnlyLayer(layer) || isCanopyTasteOnlyLayer(layer) || isBuildingsTasteOnlyLayer(layer) || isDensityTasteOnlyLayer(layer) || isForestPolygonOnlyLayer(layer) || isNoisePolygonOnlyLayer(layer) || isKpoPolygonOnlyLayer(layer)
-      ? null
-      : needsGraphOverlay(layer)
-        ? graphPoints
-        : selectOverlayPoints(featurePoints ?? [], layer);
+  const eelisOverlay: EelisArea[] | null = useMemo(
+    () => (eelisKind === null ? null : eelisAreasForKind(eelisAreas, eelisKind)),
+    [eelisAreas, eelisKind],
+  );
+  const pointOverlay: OverlayPoint[] | null = useMemo(
+    () =>
+      // FLOOD-HOOK (#487): floodzone paints polygons, never point markers.
+      // MAAPARCEL-HOOK (#491): maaparcel paints polygons, never point markers.
+      // EELIS-HOOK (#488): eelis layers paint polygons, never point markers.
+      // SEVESO-HOOK (#613): seveso paints polygons, never point markers.
+      // QUARRY-HOOK (#614): quarry paints polygons, never point markers.
+      // SOIL-HOOK (#617): soil paints polygons, never point markers.
+      // ETAK-HOOK (#618): etak paints polygons, never point markers.
+      layer === "parks" || isPolygonOnlyLayer(layer) || isPolygonOnlyMaaLayer(layer) || isEelisPolygonOnlyLayer(layer) || isSevesoPolygonOnlyLayer(layer) || isStatelandPolygonOnlyLayer(layer) || isQuarryPolygonOnlyLayer(layer) || isMaaparandusPolygonOnlyLayer(layer) || isSoilPolygonOnlyLayer(layer) || isEtakPolygonOnlyLayer(layer) || isReliefTasteOnlyLayer(layer) || isCanopyTasteOnlyLayer(layer) || isBuildingsTasteOnlyLayer(layer) || isDensityTasteOnlyLayer(layer) || isForestPolygonOnlyLayer(layer) || isNoisePolygonOnlyLayer(layer) || isKpoPolygonOnlyLayer(layer)
+        ? null
+        : needsGraphOverlay(layer)
+          ? graphPoints
+          : selectOverlayPoints(featurePoints ?? EMPTY_POINTS, layer),
+    [layer, graphPoints, featurePoints],
+  );
+  const bonusSpec = useMemo(() => bonusSpecFor(layer), [layer]);
+  const zones = useMemo(
+    () =>
+      zonesForLayer(layer, {
+        floodAreas,
+        eelisAreas: eelisOverlay,
+        sevesoAreas,
+        statelandAreas,
+        quarryAreas,
+        maaparandusAreas,
+        soilAreas,
+        etakAreas,
+        forestAreas,
+        noiseAreas,
+        kpoAreas,
+        delayAreas,
+        shedAreas,
+        harbourCells,
+        harbourPorts,
+        usePolygons,
+      }),
+    [
+      layer,
+      floodAreas,
+      eelisOverlay,
+      sevesoAreas,
+      statelandAreas,
+      quarryAreas,
+      maaparandusAreas,
+      soilAreas,
+      etakAreas,
+      forestAreas,
+      noiseAreas,
+      kpoAreas,
+      delayAreas,
+      shedAreas,
+      harbourCells,
+      harbourPorts,
+      usePolygons,
+    ],
+  );
+  const handleViewChange = useCallback(
+    (b: BBoxLike) => setView((prev) => (sameView(prev, b) ? prev : b)),
+    [],
+  );
   // PLANKTPR-HOOK (#492): the toggle counts scored fills, not points.
   const overlayCount = isPolygonOnlyLayer(layer)
     ? (floodAreas?.length ?? 0)
@@ -1362,11 +1571,11 @@ export default function LayersPage() {
         // (outside is NULL, never calm); dots ride overlayPoints, fills
         // ride harbourCells. Empty points = honest unpainted, like the
         // polygons-only layers' empty fetch.
-        points={isHarbourLayerId(layer) ? [] : (featurePoints ?? [])}
+        points={isHarbourLayerId(layer) ? EMPTY_POINTS : (featurePoints ?? EMPTY_POINTS)}
         radiusKm={radiusKmFor(layer)}
-        bonus={bonusSpecFor(layer)}
+        bonus={bonusSpec}
         // 807-HOOK (#807): scored membership zones for the zones field (page-held sidecars, mapped in zones807.ts).
-        zones={zonesForLayer(layer, { floodAreas, eelisAreas: eelisOverlay, sevesoAreas, statelandAreas, quarryAreas, maaparandusAreas, soilAreas, etakAreas, forestAreas, noiseAreas, kpoAreas, delayAreas, shedAreas, harbourCells, harbourPorts: harbourAreas?.ports ?? null, usePolygons })}
+        zones={zones}
         raster={raster}
         outlines={outlines}
         floodAreas={floodAreas}
@@ -1399,7 +1608,7 @@ export default function LayersPage() {
             : undefined
         }
         harbourCells={harbourCells}
-        harbourPorts={harbourAreas?.ports ?? null}
+        harbourPorts={harbourPorts}
         overlayPoints={pointOverlay}
         usePolygons={usePolygons}
         overlayColor={overlayColorFor(layer)}
@@ -1496,7 +1705,7 @@ export default function LayersPage() {
                     : " · euclidiline varu (kõndimisvõrk puudub)"
               : "")
         }
-        onViewChange={(b) => setView((prev) => (sameView(prev, b) ? prev : b))}
+        onViewChange={handleViewChange}
       />
     </main>
   );

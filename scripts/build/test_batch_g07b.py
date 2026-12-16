@@ -168,3 +168,16 @@ def test_ts_cal_matches_py_cal():
     assert flat["oiltank"]["sigma"] == py["oiltank"]["sigma"]
     assert flat["agriland"]["halfM"] == py["agriland"]["half_m"]
     assert flat["agriland"]["sigma"] == py["agriland"]["sigma"]
+
+
+def test_polygon_interior_filled_and_edges_densified():
+    g = tiny_grid(n=9, step=75.0)
+    lon0, lat0 = g.center_of(1 * g.cols + 1)
+    lon1, lat1 = g.center_of(7 * g.cols + 7)
+    ring = [(lon0, lat0), (lon1, lat0), (lon1, lat1), (lon0, lat1), (lon0, lat0)]
+    cells = G.cells_of_geoms(g, [ring], [])
+    center = 4 * g.cols + 4
+    assert center in cells
+    assert (1 * g.cols + 4) in cells
+    d = G.dijkstra_km(g, cells)
+    assert G.score_distance(d, G.G07B_CAL["agriland"]["half_m"])[center] == 0

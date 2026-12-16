@@ -27,11 +27,13 @@ export interface DistanceField {
 }
 
 const INF = Number.POSITIVE_INFINITY;
+const EMPTY_DIST_KM = new Float64Array(0);
 
 /**
  * 1D squared Euclidean distance transform (Felzenszwalb & Huttenlocher),
  * generalized to uniform spacing `step` (km per index) so anisotropic
  * grids stay exact: sample positions are h[q] = q·step.
+ * Uses caller-supplied scratch buffers so every row/column pass allocates zero memory.
  */
 function edt1d(
   f: Float64Array,
@@ -40,46 +42,58 @@ function edt1d(
   offset: number,
   out: Float64Array,
   step: number,
+  hBuf: Float64Array,
+  gBuf: Float64Array,
+  gh2Buf: Float64Array,
+  vBuf: Int32Array,
+  zBuf: Float64Array,
 ): void {
   // Lower envelope over FINITE samples only (+Inf parabolas never win, and
   // keeping them poisons the intersection tests with NaN). Positions are
   // in km so anisotropic grids stay exact.
-  const idx: number[] = [];
-  for (let i = 0; i < n; i++) {
-    if (f[offset + i * stride] !== INF) idx.push(i);
+  let m = 0;
+  for (let i = 0, pos = offset; i < n; i++, pos += stride) {
+    const val = f[pos];
+    if (val !== INF) {
+      const h = i * step;
+      hBuf[m] = h;
+      gBuf[m] = val;
+      gh2Buf[m] = val + h * h;
+      m++;
+    }
   }
-  if (idx.length === 0) {
-    for (let i = 0; i < n; i++) out[offset + i * stride] = INF;
+  if (m === 0) {
+    for (let i = 0, pos = offset; i < n; i++, pos += stride) {
+      out[pos] = INF;
+    }
     return;
   }
-  const m = idx.length;
-  const h = (j: number) => idx[j] * step;
-  const g = (j: number) => f[offset + idx[j] * stride];
-  const v = new Int32Array(m);
-  const z = new Float64Array(m + 1);
   let k = 0;
-  v[0] = 0;
-  z[0] = -INF;
-  z[1] = INF;
-  const sep = (j: number, vk: number) =>
-    (g(j) + h(j) * h(j) - (g(vk) + h(vk) * h(vk))) / (2 * (h(j) - h(vk)));
+  vBuf[0] = 0;
+  zBuf[0] = -INF;
+  zBuf[1] = INF;
   for (let j = 1; j < m; j++) {
-    let s = sep(j, v[k]);
-    while (s <= z[k]) {
+    const hj = hBuf[j];
+    const gh2j = gh2Buf[j];
+    let vk = vBuf[k];
+    let s = (gh2j - gh2Buf[vk]) / (2 * (hj - hBuf[vk]));
+    while (s <= zBuf[k]) {
       k--;
-      s = sep(j, v[k]);
+      vk = vBuf[k];
+      s = (gh2j - gh2Buf[vk]) / (2 * (hj - hBuf[vk]));
     }
     k++;
-    v[k] = j;
-    z[k] = s;
-    z[k + 1] = INF;
+    vBuf[k] = j;
+    zBuf[k] = s;
+    zBuf[k + 1] = INF;
   }
   k = 0;
-  for (let q = 0; q < n; q++) {
+  for (let q = 0, pos = offset; q < n; q++, pos += stride) {
     const x = q * step;
-    while (z[k + 1] < x) k++;
-    const dx = x - h(v[k]);
-    out[offset + q * stride] = dx * dx + g(v[k]);
+    while (zBuf[k + 1] < x) k++;
+    const vk = vBuf[k];
+    const dx = x - hBuf[vk];
+    out[pos] = dx * dx + gBuf[vk];
   }
 }
 
@@ -89,33 +103,58 @@ export function buildDistanceField(
   cols: number,
   rows: number,
 ): DistanceField {
+  const n = cols * rows;
+  const f = new Float64Array(n).fill(INF);
+  if (points.length === 0 || cols <= 0 || rows <= 0) {
+    return { cols, rows, bbox, distKm: f };
+  }
   const spanLon = bbox.maxlon - bbox.minlon;
   const spanLat = bbox.maxlat - bbox.minlat;
+  const invSpanLon = spanLon !== 0 ? (cols - 1) / spanLon : 0;
+  const invSpanLat = spanLat !== 0 ? (rows - 1) / spanLat : 0;
+  const minLon = bbox.minlon;
+  const minLat = bbox.minlat;
+
+  let anyHit = false;
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i];
+    if (!Number.isFinite(p.lon) || !Number.isFinite(p.lat)) continue;
+    const ix = Math.round((p.lon - minLon) * invSpanLon);
+    const iy = Math.round((p.lat - minLat) * invSpanLat);
+    if (ix < 0 || iy < 0 || ix >= cols || iy >= rows) continue;
+    f[iy * cols + ix] = 0;
+    anyHit = true;
+  }
+  if (!anyHit) {
+    return { cols, rows, bbox, distKm: f };
+  }
+
   const midLat = ((bbox.minlat + bbox.maxlat) / 2) * (Math.PI / 180);
   // Fencepost: n nodes span n−1 intervals.
   const kmPerCellX = (cols > 1 ? (spanLon * 111.32 * Math.cos(midLat)) / (cols - 1) : 0) || 1;
   const kmPerCellY = (rows > 1 ? (spanLat * 110.57) / (rows - 1) : 0) || 1;
 
-  const f = new Float64Array(cols * rows).fill(INF);
-  for (const p of points) {
-    if (!Number.isFinite(p.lon) || !Number.isFinite(p.lat)) continue;
-    const ix = Math.round(((p.lon - bbox.minlon) / spanLon) * (cols - 1));
-    const iy = Math.round(((p.lat - bbox.minlat) / spanLat) * (rows - 1));
-    if (ix < 0 || iy < 0 || ix >= cols || iy >= rows) continue;
-    f[iy * cols + ix] = 0;
-  }
-
   // Separable exact transform: columns in row-km, then rows in column-km.
-  // out[] holds squared km; unreachable stays +Inf (transparent, not faked).
-  const tmp = new Float64Array(cols * rows);
-  for (let ix = 0; ix < cols; ix++) edt1d(f, rows, cols, ix, tmp, kmPerCellY);
-  const squared = new Float64Array(cols * rows);
-  for (let iy = 0; iy < rows; iy++) edt1d(tmp, cols, 1, iy * cols, squared, kmPerCellX);
-  const distKm = new Float64Array(cols * rows);
-  for (let k = 0; k < squared.length; k++) {
-    distKm[k] = squared[k] === INF ? INF : Math.sqrt(squared[k]);
+  // Reuse `f` for the second pass and take sqrt in-place (2 grid buffers instead of 4).
+  const maxDim = Math.max(cols, rows);
+  const hBuf = new Float64Array(maxDim);
+  const gBuf = new Float64Array(maxDim);
+  const gh2Buf = new Float64Array(maxDim);
+  const vBuf = new Int32Array(maxDim);
+  const zBuf = new Float64Array(maxDim + 1);
+  const tmp = new Float64Array(n);
+
+  for (let ix = 0; ix < cols; ix++) {
+    edt1d(f, rows, cols, ix, tmp, kmPerCellY, hBuf, gBuf, gh2Buf, vBuf, zBuf);
   }
-  return { cols, rows, bbox, distKm };
+  for (let iy = 0; iy < rows; iy++) {
+    edt1d(tmp, cols, 1, iy * cols, f, kmPerCellX, hBuf, gBuf, gh2Buf, vBuf, zBuf);
+  }
+  for (let k = 0; k < n; k++) {
+    const sq = f[k];
+    f[k] = sq === INF ? INF : Math.sqrt(sq);
+  }
+  return { cols, rows, bbox, distKm: f };
 }
 
 /**
@@ -184,8 +223,16 @@ export function buildScoredField(
   // 807-HOOK (#807): scored membership zones for the zones kernel (ignored by every other kind).
   zones: Zone[] = [],
 ): ScoredField {
-  const field = buildDistanceField(points, bbox, cols, rows);
-  const bonus = new Float64Array(cols * rows);
+  const n = cols * rows;
+  const bonus = new Float64Array(n);
+  // Only avoid, quiet, and variety read field.distKm; direct-only kinds
+  // carry a lightweight geometry stub and skip the 2D EDT entirely.
+  const needsEdt =
+    spec.kind === "avoid" || spec.kind === "quiet" || spec.kind === "variety";
+  const field: DistanceField = needsEdt
+    ? buildDistanceField(points, bbox, cols, rows)
+    : { cols, rows, bbox, distKm: EMPTY_DIST_KM };
+
   // 807-HOOK (#807): membership zones paint the band grid directly — inside = band score (min-wins),
   // outside = NaN (unknown, never zero); empty zones stay all-NaN so the caller clears the field.
   if (spec.kind === "zones") {
@@ -205,11 +252,16 @@ export function buildScoredField(
       (pt) => (pt as ScoredPoint).a ?? 0,
       5,
     );
-    const direct = new Float64Array(cols * rows);
-    for (let k = 0; k < direct.length; k++) {
+    const direct = new Float64Array(n);
+    const half = spec.half;
+    for (let k = 0; k < n; k++) {
       const s = area[k];
-      const raw = (100 * s) / (s + spec.half);
-      direct[k] = s > 0 && raw >= 3 ? Math.min(100, raw) : NaN;
+      if (s > 0) {
+        const raw = (100 * s) / (s + half);
+        direct[k] = raw >= 3 ? (raw > 100 ? 100 : raw) : NaN;
+      } else {
+        direct[k] = NaN;
+      }
     }
     return { field, bonus, sigmaKm, direct };
   }
@@ -221,15 +273,17 @@ export function buildScoredField(
   // obstruction and the inventory is near-complete). EMPTY input stays
   // all-NaN (nothing loaded is unknown — never a faked open 100).
   if (spec.kind === "sparse") {
-    const direct = new Float64Array(cols * rows);
+    const direct = new Float64Array(n);
     if (points.length === 0) {
       direct.fill(NaN);
       return { field, bonus, sigmaKm, direct };
     }
     const density = splatValues(points, bbox, cols, rows, sigmaKm, () => 1, 5);
-    for (let k = 0; k < direct.length; k++) {
-      const s = density[k];
-      direct[k] = Math.min(100, (100 * spec.half) / (s + spec.half));
+    const half = spec.half;
+    const hundredHalf = 100 * half;
+    for (let k = 0; k < n; k++) {
+      const v = hundredHalf / (density[k] + half);
+      direct[k] = v > 100 ? 100 : v;
     }
     return { field, bonus, sigmaKm, direct };
   }
@@ -244,22 +298,59 @@ export function buildScoredField(
   // balconies. Zero witnesses stays NaN (unknown, never zero — the
   // scorer reads the same gap as NULL with hinnang + EI OLE).
   if (spec.kind === "bands") {
-    const direct = new Float64Array(cols * rows);
+    const direct = new Float64Array(n).fill(NaN);
+    if (points.length === 0 || cols <= 0 || rows <= 0) {
+      return { field, bonus, sigmaKm, direct };
+    }
+    const counts = new Int32Array(n);
     const spanLon = bbox.maxlon - bbox.minlon;
     const spanLat = bbox.maxlat - bbox.minlat;
     const kx = 111.32 * Math.cos((((bbox.minlat + bbox.maxlat) / 2) * Math.PI) / 180);
     const radiusKm = spec.radiusM / 1000;
-    for (let k = 0; k < direct.length; k++) {
-      const iy = Math.floor(k / cols);
-      const ix = k % cols;
-      const clon = bbox.minlon + (cols > 1 ? (ix / (cols - 1)) * spanLon : 0);
-      const clat = bbox.minlat + (rows > 1 ? (iy / (rows - 1)) * spanLat : 0);
-      let n = 0;
-      for (const p of points) {
-        const d = Math.hypot((clon - p.lon) * kx, (clat - p.lat) * 110.57);
-        if (d <= radiusKm) n++;
+    const radiusKmSq = radiusKm * radiusKm;
+    const stepLon = cols > 1 ? spanLon / (cols - 1) : 0;
+    const stepLat = rows > 1 ? spanLat / (rows - 1) : 0;
+    const invStepLon = stepLon > 0 ? 1 / stepLon : 0;
+    const invStepLat = stepLat > 0 ? 1 / stepLat : 0;
+    const dxDeg = kx > 0 ? radiusKm / kx : Infinity;
+    const dyDeg = radiusKm / 110.57;
+    const colsM1 = cols - 1;
+    const rowsM1 = rows - 1;
+
+    for (let i = 0; i < points.length; i++) {
+      const p = points[i];
+      if (!Number.isFinite(p.lon) || !Number.isFinite(p.lat)) continue;
+      const ix0 =
+        invStepLon > 0 ? Math.max(0, Math.floor((p.lon - dxDeg - bbox.minlon) * invStepLon) - 1) : 0;
+      const ix1 =
+        invStepLon > 0
+          ? Math.min(colsM1, Math.ceil((p.lon + dxDeg - bbox.minlon) * invStepLon) + 1)
+          : colsM1;
+      if (ix0 > ix1) continue;
+      const iy0 =
+        invStepLat > 0 ? Math.max(0, Math.floor((p.lat - dyDeg - bbox.minlat) * invStepLat) - 1) : 0;
+      const iy1 =
+        invStepLat > 0
+          ? Math.min(rowsM1, Math.ceil((p.lat + dyDeg - bbox.minlat) * invStepLat) + 1)
+          : rowsM1;
+      if (iy0 > iy1) continue;
+      for (let iy = iy0; iy <= iy1; iy++) {
+        const dy = (bbox.minlat + iy * stepLat - p.lat) * 110.57;
+        const rem = radiusKmSq - dy * dy;
+        if (rem < 0) continue;
+        const rowOffset = iy * cols;
+        for (let ix = ix0; ix <= ix1; ix++) {
+          const dx = (bbox.minlon + ix * stepLon - p.lon) * kx;
+          if (dx * dx <= rem) counts[rowOffset + ix]++;
+        }
       }
-      direct[k] = n <= 0 ? NaN : n <= 1 ? spec.one : n <= 3 ? spec.twoThree : spec.fourPlus;
+    }
+    const { one, twoThree, fourPlus } = spec;
+    for (let k = 0; k < n; k++) {
+      const cnt = counts[k];
+      if (cnt > 0) {
+        direct[k] = cnt <= 1 ? one : cnt <= 3 ? twoThree : fourPlus;
+      }
     }
     return { field, bonus, sigmaKm, direct };
   }
@@ -291,27 +382,61 @@ export function buildScoredField(
   // shores. No point in radius, or nearest q absent, stays NaN
   // (unknown, never zero — the scorer reads the same gap as NULL).
   if (spec.kind === "qbands") {
-    const direct = new Float64Array(cols * rows);
+    const direct = new Float64Array(n).fill(NaN);
+    if (points.length === 0 || cols <= 0 || rows <= 0) {
+      return { field, bonus, sigmaKm, direct };
+    }
+    const bestSq = new Float64Array(n).fill(INF);
     const spanLon = bbox.maxlon - bbox.minlon;
     const spanLat = bbox.maxlat - bbox.minlat;
     const kx = 111.32 * Math.cos((((bbox.minlat + bbox.maxlat) / 2) * Math.PI) / 180);
     const radiusKm = spec.radiusM / 1000;
-    for (let k = 0; k < direct.length; k++) {
-      const iy = Math.floor(k / cols);
-      const ix = k % cols;
-      const clon = bbox.minlon + (cols > 1 ? (ix / (cols - 1)) * spanLon : 0);
-      const clat = bbox.minlat + (rows > 1 ? (iy / (rows - 1)) * spanLat : 0);
-      let best = Infinity;
-      let band = NaN;
-      for (const p of points) {
-        const d = Math.hypot((clon - p.lon) * kx, (clat - p.lat) * 110.57);
-        if (d <= radiusKm && d < best) {
-          best = d;
-          const q = (p as ScoredPoint).q;
-          band = typeof q === "number" && Number.isFinite(q) ? q : NaN;
+    const radiusKmSq = radiusKm * radiusKm;
+    const stepLon = cols > 1 ? spanLon / (cols - 1) : 0;
+    const stepLat = rows > 1 ? spanLat / (rows - 1) : 0;
+    const invStepLon = stepLon > 0 ? 1 / stepLon : 0;
+    const invStepLat = stepLat > 0 ? 1 / stepLat : 0;
+    const dxDeg = kx > 0 ? radiusKm / kx : Infinity;
+    const dyDeg = radiusKm / 110.57;
+    const colsM1 = cols - 1;
+    const rowsM1 = rows - 1;
+
+    for (let i = 0; i < points.length; i++) {
+      const p = points[i];
+      if (!Number.isFinite(p.lon) || !Number.isFinite(p.lat)) continue;
+      const ix0 =
+        invStepLon > 0 ? Math.max(0, Math.floor((p.lon - dxDeg - bbox.minlon) * invStepLon) - 1) : 0;
+      const ix1 =
+        invStepLon > 0
+          ? Math.min(colsM1, Math.ceil((p.lon + dxDeg - bbox.minlon) * invStepLon) + 1)
+          : colsM1;
+      if (ix0 > ix1) continue;
+      const iy0 =
+        invStepLat > 0 ? Math.max(0, Math.floor((p.lat - dyDeg - bbox.minlat) * invStepLat) - 1) : 0;
+      const iy1 =
+        invStepLat > 0
+          ? Math.min(rowsM1, Math.ceil((p.lat + dyDeg - bbox.minlat) * invStepLat) + 1)
+          : rowsM1;
+      if (iy0 > iy1) continue;
+      const q = p.q;
+      const band = typeof q === "number" && Number.isFinite(q) ? q : NaN;
+      for (let iy = iy0; iy <= iy1; iy++) {
+        const dy = (bbox.minlat + iy * stepLat - p.lat) * 110.57;
+        const dy2 = dy * dy;
+        if (dy2 > radiusKmSq) continue;
+        const rowOffset = iy * cols;
+        for (let ix = ix0; ix <= ix1; ix++) {
+          const dx = (bbox.minlon + ix * stepLon - p.lon) * kx;
+          const d2 = dx * dx + dy2;
+          if (d2 <= radiusKmSq) {
+            const idx = rowOffset + ix;
+            if (d2 < bestSq[idx]) {
+              bestSq[idx] = d2;
+              direct[idx] = band;
+            }
+          }
         }
       }
-      direct[k] = band;
     }
     return { field, bonus, sigmaKm, direct };
   }
@@ -326,32 +451,69 @@ export function buildScoredField(
   // stays NaN (unknown, never zero — the scorer reads the same gap as
   // NULL).
   if (spec.kind === "dbands") {
-    const direct = new Float64Array(cols * rows);
+    const direct = new Float64Array(n).fill(NaN);
+    if (points.length === 0 || cols <= 0 || rows <= 0) {
+      return { field, bonus, sigmaKm, direct };
+    }
+    const bestSq = new Float64Array(n).fill(INF);
     const spanLon = bbox.maxlon - bbox.minlon;
     const spanLat = bbox.maxlat - bbox.minlat;
     const kx = 111.32 * Math.cos((((bbox.minlat + bbox.maxlat) / 2) * Math.PI) / 180);
     const radiusKm = spec.radiusM / 1000;
-    for (let k = 0; k < direct.length; k++) {
-      const iy = Math.floor(k / cols);
-      const ix = k % cols;
-      const clon = bbox.minlon + (cols > 1 ? (ix / (cols - 1)) * spanLon : 0);
-      const clat = bbox.minlat + (rows > 1 ? (iy / (rows - 1)) * spanLat : 0);
-      let best = Infinity;
-      for (const p of points) {
-        const d = Math.hypot((clon - p.lon) * kx, (clat - p.lat) * 110.57);
-        if (d <= radiusKm && d < best) best = d;
-      }
-      let band = NaN;
-      if (best !== Infinity) {
-        const distM = best * 1000;
-        for (const [edgeM, edgeBand] of spec.edges) {
-          if (distM <= edgeM) {
-            band = edgeBand;
-            break;
+    const radiusKmSq = radiusKm * radiusKm;
+    const stepLon = cols > 1 ? spanLon / (cols - 1) : 0;
+    const stepLat = rows > 1 ? spanLat / (rows - 1) : 0;
+    const invStepLon = stepLon > 0 ? 1 / stepLon : 0;
+    const invStepLat = stepLat > 0 ? 1 / stepLat : 0;
+    const dxDeg = kx > 0 ? radiusKm / kx : Infinity;
+    const dyDeg = radiusKm / 110.57;
+    const colsM1 = cols - 1;
+    const rowsM1 = rows - 1;
+
+    for (let i = 0; i < points.length; i++) {
+      const p = points[i];
+      if (!Number.isFinite(p.lon) || !Number.isFinite(p.lat)) continue;
+      const ix0 =
+        invStepLon > 0 ? Math.max(0, Math.floor((p.lon - dxDeg - bbox.minlon) * invStepLon) - 1) : 0;
+      const ix1 =
+        invStepLon > 0
+          ? Math.min(colsM1, Math.ceil((p.lon + dxDeg - bbox.minlon) * invStepLon) + 1)
+          : colsM1;
+      if (ix0 > ix1) continue;
+      const iy0 =
+        invStepLat > 0 ? Math.max(0, Math.floor((p.lat - dyDeg - bbox.minlat) * invStepLat) - 1) : 0;
+      const iy1 =
+        invStepLat > 0
+          ? Math.min(rowsM1, Math.ceil((p.lat + dyDeg - bbox.minlat) * invStepLat) + 1)
+          : rowsM1;
+      if (iy0 > iy1) continue;
+      for (let iy = iy0; iy <= iy1; iy++) {
+        const dy = (bbox.minlat + iy * stepLat - p.lat) * 110.57;
+        const dy2 = dy * dy;
+        if (dy2 > radiusKmSq) continue;
+        const rowOffset = iy * cols;
+        for (let ix = ix0; ix <= ix1; ix++) {
+          const dx = (bbox.minlon + ix * stepLon - p.lon) * kx;
+          const d2 = dx * dx + dy2;
+          if (d2 <= radiusKmSq) {
+            const idx = rowOffset + ix;
+            if (d2 < bestSq[idx]) bestSq[idx] = d2;
           }
         }
       }
-      direct[k] = band;
+    }
+    const edges = spec.edges;
+    const edgeCount = edges.length;
+    for (let k = 0; k < n; k++) {
+      const d2 = bestSq[k];
+      if (d2 === INF) continue;
+      const distM = Math.sqrt(d2) * 1000;
+      for (let e = 0; e < edgeCount; e++) {
+        if (distM <= edges[e][0]) {
+          direct[k] = edges[e][1];
+          break;
+        }
+      }
     }
     return { field, bonus, sigmaKm, direct };
   }
@@ -361,7 +523,7 @@ export function buildScoredField(
   // All-NaN direct paints nothing (never zero, never a faked score);
   // the markers ride selectOverlayPoints, not this grid.
   if (spec.kind === "pins") {
-    const direct = new Float64Array(cols * rows).fill(NaN);
+    const direct = new Float64Array(n).fill(NaN);
     return { field, bonus, sigmaKm, direct };
   }
   if (spec.kind === "trips") {
@@ -379,16 +541,28 @@ export function buildScoredField(
       5,
     );
     const classes = classSplats(points, (p) => stopMode(p.tags), bbox, cols, rows, sigmaKm);
-    const direct = new Float64Array(cols * rows);
-    for (let k = 0; k < direct.length; k++) {
+    const classArrays = Array.from(classes.values());
+    const numClasses = classArrays.length;
+    const canEarnModeBonus = numClasses >= spec.minModes;
+    const direct = new Float64Array(n);
+    const half = spec.half;
+    const minModes = spec.minModes;
+    const modeBonus = spec.modeBonus;
+    for (let k = 0; k < n; k++) {
       const s = trips[k];
-      const raw = (100 * s) / (s + spec.half);
-      direct[k] = s > 0 && raw >= 3 ? Math.min(100, raw) : NaN;
-      let modes = 0;
-      for (const w of classes.values()) {
-        if (w[k] > PRESENT) modes++;
+      if (s > 0) {
+        const raw = (100 * s) / (s + half);
+        direct[k] = raw >= 3 ? (raw > 100 ? 100 : raw) : NaN;
+      } else {
+        direct[k] = NaN;
       }
-      bonus[k] = modes >= spec.minModes ? spec.modeBonus : 0;
+      if (canEarnModeBonus) {
+        let modes = 0;
+        for (let c = 0; c < numClasses; c++) {
+          if (classArrays[c][k] > PRESENT) modes++;
+        }
+        bonus[k] = modes >= minModes ? modeBonus : 0;
+      }
     }
     return { field, bonus, sigmaKm, direct };
   }
@@ -412,15 +586,17 @@ export function buildScoredField(
   // about direction (near wood = low fire-safety score). NaN past the
   // field (unreachable stays unknown, never faked safe).
   if (spec.kind === "avoid") {
-    const direct = new Float64Array(cols * rows);
-    for (let k = 0; k < direct.length; k++) {
-      const d = field.distKm[k];
+    const direct = new Float64Array(n);
+    const distKm = field.distKm;
+    const negLn2OverHalf = -Math.LN2 / spec.half;
+    for (let k = 0; k < n; k++) {
+      const d = distKm[k];
       if (!Number.isFinite(d)) {
         direct[k] = NaN;
         continue;
       }
-      const raw = 100 * (1 - Math.pow(2, -d / spec.half));
-      direct[k] = Math.min(100, Math.max(0, raw));
+      const raw = 100 * (1 - Math.exp(d * negLn2OverHalf));
+      direct[k] = raw > 100 ? 100 : raw < 0 ? 0 : raw;
     }
     return { field, bonus, sigmaKm, direct };
   }
@@ -434,10 +610,17 @@ export function buildScoredField(
   // two-signal field, the fallback the honest subset). +Inf stays NaN
   // (unknown, never faked).
   if (spec.kind === "quiet") {
-    const direct = new Float64Array(cols * rows);
-    for (let k = 0; k < direct.length; k++) {
-      const d = field.distKm[k];
-      direct[k] = d === INF ? NaN : Math.min(100, (100 * d * 1000) / (d * 1000 + spec.halfM));
+    const direct = new Float64Array(n);
+    const distKm = field.distKm;
+    const halfKm = spec.halfM / 1000;
+    for (let k = 0; k < n; k++) {
+      const d = distKm[k];
+      if (d === INF) {
+        direct[k] = NaN;
+      } else {
+        const v = (100 * d) / (d + halfKm);
+        direct[k] = v > 100 ? 100 : v;
+      }
     }
     return { field, bonus, sigmaKm, direct };
   }
@@ -448,33 +631,61 @@ export function buildScoredField(
   // max-merged; outside every disc stays NaN (unknown, never zero).
   // Points without a range carry no usable measurement and are skipped.
   if (spec.kind === "cover") {
-    const direct = new Float64Array(cols * rows);
-    const discs: { x: number; y: number; rKm: number }[] = [];
-    for (const p of points) {
-      const rM = Number(p.tags?.ulatus_m);
-      if (!Number.isFinite(rM) || rM <= 0) continue;
-      discs.push({ x: p.lon, y: p.lat, rKm: rM / 1000 });
+    const direct = new Float64Array(n).fill(NaN);
+    if (points.length === 0 || cols <= 0 || rows <= 0) {
+      return { field, bonus, sigmaKm, direct };
     }
     // Same geometry as buildDistanceField: fencepost nodes, equirect
     // projection at mid latitude (not haversine — consistent in-module).
     const spanLon = bbox.maxlon - bbox.minlon;
     const spanLat = bbox.maxlat - bbox.minlat;
     const kx = 111.32 * Math.cos((((bbox.minlat + bbox.maxlat) / 2) * Math.PI) / 180);
-    for (let k = 0; k < direct.length; k++) {
-      const iy = Math.floor(k / cols);
-      const ix = k % cols;
-      const clon = bbox.minlon + (cols > 1 ? (ix / (cols - 1)) * spanLon : 0);
-      const clat = bbox.minlat + (rows > 1 ? (iy / (rows - 1)) * spanLat : 0);
-      let best = 0;
-      let covered = false;
-      for (const d of discs) {
-        const dist = Math.hypot((clon - d.x) * kx, (clat - d.y) * 110.57);
-        if (dist > d.rKm) continue;
-        covered = true;
-        const v = 1 - dist / d.rKm;
-        if (v > best) best = v;
+    const stepLon = cols > 1 ? spanLon / (cols - 1) : 0;
+    const stepLat = rows > 1 ? spanLat / (rows - 1) : 0;
+    const invStepLon = stepLon > 0 ? 1 / stepLon : 0;
+    const invStepLat = stepLat > 0 ? 1 / stepLat : 0;
+    const colsM1 = cols - 1;
+    const rowsM1 = rows - 1;
+
+    for (let i = 0; i < points.length; i++) {
+      const p = points[i];
+      if (!Number.isFinite(p.lon) || !Number.isFinite(p.lat)) continue;
+      const rM = Number(p.tags?.ulatus_m);
+      if (!Number.isFinite(rM) || rM <= 0) continue;
+      const rKm = rM / 1000;
+      const rKmSq = rKm * rKm;
+      const invRKm = 1 / rKm;
+      const dxDeg = kx > 0 ? rKm / kx : Infinity;
+      const dyDeg = rKm / 110.57;
+      const ix0 =
+        invStepLon > 0 ? Math.max(0, Math.floor((p.lon - dxDeg - bbox.minlon) * invStepLon) - 1) : 0;
+      const ix1 =
+        invStepLon > 0
+          ? Math.min(colsM1, Math.ceil((p.lon + dxDeg - bbox.minlon) * invStepLon) + 1)
+          : colsM1;
+      if (ix0 > ix1) continue;
+      const iy0 =
+        invStepLat > 0 ? Math.max(0, Math.floor((p.lat - dyDeg - bbox.minlat) * invStepLat) - 1) : 0;
+      const iy1 =
+        invStepLat > 0
+          ? Math.min(rowsM1, Math.ceil((p.lat + dyDeg - bbox.minlat) * invStepLat) + 1)
+          : rowsM1;
+      if (iy0 > iy1) continue;
+      for (let iy = iy0; iy <= iy1; iy++) {
+        const dy = (bbox.minlat + iy * stepLat - p.lat) * 110.57;
+        const dy2 = dy * dy;
+        if (dy2 > rKmSq) continue;
+        const rowOffset = iy * cols;
+        for (let ix = ix0; ix <= ix1; ix++) {
+          const dx = (bbox.minlon + ix * stepLon - p.lon) * kx;
+          const d2 = dx * dx + dy2;
+          if (d2 > rKmSq) continue;
+          const v = Math.min(100, 100 * (1 - Math.sqrt(d2) * invRKm));
+          const idx = rowOffset + ix;
+          const cur = direct[idx];
+          if (Number.isNaN(cur) || v > cur) direct[idx] = v;
+        }
       }
-      direct[k] = covered ? Math.min(100, 100 * best) : NaN;
     }
     return { field, bonus, sigmaKm, direct };
   }
@@ -490,13 +701,21 @@ export function buildScoredField(
       rows,
       sigmaKm,
     );
-    const n = Math.floor(spec.cap / spec.per);
-    for (let k = 0; k < bonus.length; k++) {
-      let distinct = 0;
-      for (const w of classes.values()) {
-        if (w[k] > PRESENT) distinct++;
+    const classArrays = Array.from(classes.values());
+    const numClasses = classArrays.length;
+    if (numClasses > 1) {
+      const capCount = Math.floor(spec.cap / spec.per);
+      const per = spec.per;
+      for (let k = 0; k < n; k++) {
+        let distinct = 0;
+        for (let c = 0; c < numClasses; c++) {
+          if (classArrays[c][k] > PRESENT) distinct++;
+        }
+        if (distinct > 1) {
+          const extras = distinct - 1;
+          bonus[k] = per * (extras < capCount ? extras : capCount);
+        }
       }
-      bonus[k] = spec.per * Math.min(n, Math.max(0, distinct - 1));
     }
   }
   return { field, bonus, sigmaKm, direct: null };
@@ -522,15 +741,33 @@ export function bonusAt(s: ScoredField, ix: number, iy: number): number {
 
 /** Byte RGBA upload of the combined score. */
 export function scoredToRgba(s: ScoredField): Uint8ClampedArray {
-  const { cols, rows } = s.field;
-  const out = new Uint8ClampedArray(cols * rows * 4);
-  for (let iy = 0; iy < rows; iy++) {
-    for (let ix = 0; ix < cols; ix++) {
-      const v = scoredAt(s, ix, iy);
-      const o = (iy * cols + ix) * 4;
+  const { cols, rows, distKm } = s.field;
+  const n = cols * rows;
+  const out = new Uint8ClampedArray(n * 4);
+  const bonus = s.bonus;
+  const direct = s.direct;
+  if (direct) {
+    for (let k = 0; k < n; k++) {
+      const v = direct[k];
+      const combined = Number.isNaN(v) ? 0 : Math.min(100, v + bonus[k]);
+      const o = k * 4;
       // Unknown renders as score-0 red (user-asked); hover still reports
       // no-data, so the distinction survives in the readout.
-      const [r, g, b] = colorForValue(v ?? 0);
+      const [r, g, b] = colorForValue(combined);
+      out[o] = r;
+      out[o + 1] = g;
+      out[o + 2] = b;
+      out[o + 3] = 255;
+    }
+  } else {
+    const invSigma = -1 / s.sigmaKm;
+    for (let k = 0; k < n; k++) {
+      const d = distKm[k];
+      const combined = Number.isFinite(d)
+        ? Math.min(100, 100 * Math.exp(d * invSigma) + bonus[k])
+        : 0;
+      const o = k * 4;
+      const [r, g, b] = colorForValue(combined);
       out[o] = r;
       out[o + 1] = g;
       out[o + 2] = b;
@@ -552,22 +789,40 @@ export function sampleScored(
   if (gx < 0 || gy < 0 || gx > cols - 1 || gy > rows - 1) return null;
   const x0 = Math.floor(gx);
   const y0 = Math.floor(gy);
+  const x1 = x0 + 1 < cols ? x0 + 1 : cols - 1;
+  const y1 = y0 + 1 < rows ? y0 + 1 : rows - 1;
   const fx = gx - x0;
   const fy = gy - y0;
+  const fx0 = 1 - fx;
+  const fy0 = 1 - fy;
   let sv = 0;
   let sw = 0;
-  const corners: [number, number, number][] = [
-    [x0, y0, (1 - fx) * (1 - fy)],
-    [Math.min(cols - 1, x0 + 1), y0, fx * (1 - fy)],
-    [x0, Math.min(rows - 1, y0 + 1), (1 - fx) * fy],
-    [Math.min(cols - 1, x0 + 1), Math.min(rows - 1, y0 + 1), fx * fy],
-  ];
-  for (const [ix, iy, fw] of corners) {
-    const vv = scoredAt(s, ix, iy);
-    if (vv === null) continue;
+
+  let vv = scoredAt(s, x0, y0);
+  if (vv !== null) {
+    const fw = fx0 * fy0;
     sv += fw * vv;
     sw += fw;
   }
+  vv = scoredAt(s, x1, y0);
+  if (vv !== null) {
+    const fw = fx * fy0;
+    sv += fw * vv;
+    sw += fw;
+  }
+  vv = scoredAt(s, x0, y1);
+  if (vv !== null) {
+    const fw = fx0 * fy;
+    sv += fw * vv;
+    sw += fw;
+  }
+  vv = scoredAt(s, x1, y1);
+  if (vv !== null) {
+    const fw = fx * fy;
+    sv += fw * vv;
+    sw += fw;
+  }
+
   if (sw <= 0) return null;
   return { value: sv / sw, coverage: 1 };
 }
@@ -642,28 +897,48 @@ export function sampleField(
   lat: number,
   sigmaKm: number,
 ): { value: number; coverage: number } | null {
-  const { cols, rows, bbox } = f;
+  const { cols, rows, bbox, distKm } = f;
   const gx = ((lon - bbox.minlon) / (bbox.maxlon - bbox.minlon)) * (cols - 1);
   const gy = ((lat - bbox.minlat) / (bbox.maxlat - bbox.minlat)) * (rows - 1);
   if (gx < 0 || gy < 0 || gx > cols - 1 || gy > rows - 1) return null;
   const x0 = Math.floor(gx);
   const y0 = Math.floor(gy);
+  const x1 = x0 + 1 < cols ? x0 + 1 : cols - 1;
+  const y1 = y0 + 1 < rows ? y0 + 1 : rows - 1;
   const fx = gx - x0;
   const fy = gy - y0;
+  const fx0 = 1 - fx;
+  const fy0 = 1 - fy;
+  const row0 = y0 * cols;
+  const row1 = y1 * cols;
   let d = 0;
   let wsum = 0;
-  const corners: [number, number, number][] = [
-    [x0, y0, (1 - fx) * (1 - fy)],
-    [Math.min(cols - 1, x0 + 1), y0, fx * (1 - fy)],
-    [x0, Math.min(rows - 1, y0 + 1), (1 - fx) * fy],
-    [Math.min(cols - 1, x0 + 1), Math.min(rows - 1, y0 + 1), fx * fy],
-  ];
-  for (const [ix, iy, fw] of corners) {
-    const dd = f.distKm[iy * cols + ix];
-    if (!Number.isFinite(dd)) continue;
+
+  let dd = distKm[row0 + x0];
+  if (Number.isFinite(dd)) {
+    const fw = fx0 * fy0;
     d += fw * dd;
     wsum += fw;
   }
+  dd = distKm[row0 + x1];
+  if (Number.isFinite(dd)) {
+    const fw = fx * fy0;
+    d += fw * dd;
+    wsum += fw;
+  }
+  dd = distKm[row1 + x0];
+  if (Number.isFinite(dd)) {
+    const fw = fx0 * fy;
+    d += fw * dd;
+    wsum += fw;
+  }
+  dd = distKm[row1 + x1];
+  if (Number.isFinite(dd)) {
+    const fw = fx * fy;
+    d += fw * dd;
+    wsum += fw;
+  }
+
   if (wsum <= 0) return null;
   const v = proximityValue(d / wsum, sigmaKm);
   return v === null ? null : { value: v, coverage: 1 };

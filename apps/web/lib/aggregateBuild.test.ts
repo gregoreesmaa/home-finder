@@ -200,6 +200,31 @@ describe("resampleStandardRaster + window-raster feeds", () => {
     expect(conformsToGrid(built[0].raster, smallGrid)).toBe(true);
     expect(built[0].raster.bytes[0]).toBe(70);
   });
+
+  it("returns src directly in O(1) when dims match and bbox agrees within 1e-9", () => {
+    const src: StandardRaster = {
+      cols: smallGrid.cols,
+      rows: smallGrid.rows,
+      bbox: {
+        minlon: smallGrid.bbox.minlon + 1e-11,
+        minlat: smallGrid.bbox.minlat - 1e-11,
+        maxlon: smallGrid.bbox.maxlon + 1e-11,
+        maxlat: smallGrid.bbox.maxlat - 1e-11,
+      },
+      step_m: 100,
+      bytes: new Uint8Array(smallGrid.cols * smallGrid.rows).fill(77),
+    };
+    const fast = resampleStandardRaster(src, smallGrid);
+    expect(fast).toBe(src);
+
+    const shifted: StandardRaster = {
+      ...src,
+      bbox: { ...smallGrid.bbox, minlon: smallGrid.bbox.minlon + 1e-5 },
+    };
+    const resampled = resampleStandardRaster(shifted, smallGrid);
+    expect(resampled).not.toBe(shifted);
+    expect(resampled.bytes[0]).toBe(STANDARD_UNKNOWN);
+  });
 });
 
 describe("explainAggregateCell", () => {

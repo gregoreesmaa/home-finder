@@ -201,19 +201,75 @@ def _is_closed(coords):
     return len(coords) > 1 and coords[0] == coords[-1]
 
 
-def _read_derived_areas(snap, fname, keep, stats):
+def ring_scan_cells(grid, ring):
+    """Cell ids whose centre falls strictly inside the ring (even-odd).
+
+    Scanline over the ring's row span: row/ring crossings sorted, cells
+    filled between pairs. Holes are not cut (conservative, documented).
+    """
+    lons = [p[0] for p in ring]
+    lats = [p[1] for p in ring]
+    minlon, minlat, _, _ = grid.bbox
+    ix0 = max(0, int((min(lons) - minlon) * LON_KM * 1000 / grid.step))
+    ix1 = min(grid.cols - 1, int((max(lons) - minlon) * LON_KM * 1000 / grid.step))
+    iy0 = max(0, int((min(lats) - minlat) * LAT_KM * 1000 / grid.step))
+    iy1 = min(grid.rows - 1, int((max(lats) - minlat) * LAT_KM * 1000 / grid.step))
+    cells = set()
+    n = len(ring)
+    for iy in range(iy0, iy1 + 1):
+        lat = minlat + (iy + 0.5) * grid.step / 1000 / LAT_KM
+        xs = []
+        for i in range(n):
+            x1, y1 = ring[i]
+            x2, y2 = ring[(i + 1) % n]
+            if (y1 > lat) != (y2 > lat):
+                xs.append(x1 + (lat - y1) / (y2 - y1) * (x2 - x1))
+        xs.sort()
+        for j in range(0, len(xs) - 1, 2):
+            xa, xb = xs[j], xs[j + 1]
+            # Cell centre strictly inside: first centre with clon > xa.
+            ka = max(ix0, int(math.floor((xa - minlon) * LON_KM * 1000
+                                         / grid.step - 0.5)) + 1)
+            kb = min(ix1, int(math.ceil((xb - minlon) * LON_KM * 1000
+                                        / grid.step - 0.5)) - 1)
+            for ix in range(ka, kb + 1):
+                cells.add(iy * grid.cols + ix)
+    return cells
+
+
+def cells_of_geoms(grid, rings, points, step_km=0.05):
+    """Source cells: polygon interiors (scanline) + densified edges + points."""
+    cells = set()
+    for ring in rings:
+        if len(ring) >= 4:
+            cells.update(ring_scan_cells(grid, ring))
+        closed = ring if _is_closed(ring) else list(ring) + [ring[0]]
+        for lon, lat in _densify_line(closed, step_km=step_km):
+            k = grid.cell_of(lon, lat)
+            if k is not None:
+                cells.add(k)
+    for lon, lat in points:
+        k = grid.cell_of(lon, lat)
+        if k is not None:
+            cells.add(k)
+    return cells
+
+
+def _read_derived_areas_geoms(snap, fname, keep, stats):
     """Shared derived-*.geojson reader (FeatureCollection from osmium).
 
-    Keeps tagged MultiPolygons (ring-sampled), genuinely OPEN tagged
+    Keeps tagged Polygons/MultiPolygons (outer rings for scanline interior
+    fill + <=50 m densified edge stamping), genuinely OPEN tagged
     LineStrings (densified) and tagged Points; drops closed-way
     LineString twins (same area re-emitted) and untagged member objects
     pulled in for relation completeness. `keep(props)` returns the
-    stats key for a wanted feature, else None. Returns ([(lon, lat)],
-    stats).
+    stats key for a wanted feature, else None. Returns ([[(lon, lat)]],
+    [(lon, lat)], stats).
     """
     with open(_need(snap, "osm", fname), encoding="utf-8") as f:
         d = json.load(f)
     feats = d["features"] if isinstance(d, dict) else d
+    rings = []
     pts = []
     for feat in feats:
         if not isinstance(feat, dict):
@@ -233,13 +289,14 @@ def _read_derived_areas(snap, fname, keep, stats):
         if gtype == "Point":
             pts.append((coords[0], coords[1]))
             stats[key] += 1
-        elif gtype == "MultiPolygon":
-            for poly in coords:
-                if not poly:
-                    continue
-                ring = poly[0]
-                pts.extend((c[0], c[1])
-                           for c in ring[:: max(1, len(ring) // 50)])
+        elif gtype in ("Polygon", "MultiPolygon"):
+            outer_rings = [coords[0]] if gtype == "Polygon" \
+                else [poly[0] for poly in coords if poly and poly[0]]
+            for ring in outer_rings:
+                co = [(c[0], c[1]) for c in ring]
+                if len(co) >= 4:
+                    rings.append(co)
+                pts.extend(co[:: max(1, len(co) // 50)])
             stats[key] += 1
         elif gtype == "LineString":
             co = [(c[0], c[1]) for c in coords]
@@ -250,52 +307,49 @@ def _read_derived_areas(snap, fname, keep, stats):
             stats[key] += 1
         else:
             stats["untagged_dropped"] += 1
+    return rings, pts, stats
+
+
+def _read_derived_areas(snap, fname, keep, stats):
+    """Backwards-compatible wrapper returning ([(lon, lat)], stats)."""
+    _rings, pts, stats = _read_derived_areas_geoms(snap, fname, keep, stats)
     return pts, stats
 
 
-def read_brownfield_points(snap):
-    """Former-industrial ring points (derived-soil.geojson).
-
-    Verified 2026-09-12: 53 landuse=brownfield features = 24 areas +
-    closed-way twins + 5 untagged member objects. Polygons yield
-    stride-sampled outer-ring points (interior coverage comes free:
-    a distance field only needs the boundary); densified to ~50 m so
-    long straight fences stamp continuous cells.
-    Returns ([(lon, lat)], stats).
-    """
+def read_brownfield_geoms(snap):
+    """Former-industrial outer rings + points (derived-soil.geojson)."""
     stats = {"areas": 0, "twins_dropped": 0, "untagged_dropped": 0}
 
     def keep(props):
         return "areas" if props.get("landuse") == "brownfield" else None
 
-    return _read_derived_areas(snap, "derived-soil.geojson", keep, stats)
+    return _read_derived_areas_geoms(snap, "derived-soil.geojson", keep, stats)
 
 
-def read_tank_points(snap):
-    """Mapped-tank source points (derived-tanks.geojson).
+def read_brownfield_points(snap):
+    """Former-industrial ring points (backwards-compatible wrapper)."""
+    _rings, pts, stats = read_brownfield_geoms(snap)
+    return pts, stats
 
-    Verified 2026-09-12: 825 man_made=storage_tank features = 402
-    areas + 24 points + closed-way twins. The whole mapped stock is
-    kept (no content allowlist — see module docstring); genuinely OPEN
-    tagged LineStrings are densified, tank nodes on tank polygons merge
-    in the 20 m dedupe (twin guard). Returns ([(lon, lat)], stats).
-    """
+
+def read_tank_geoms(snap):
+    """Mapped-tank outer rings + points (derived-tanks.geojson)."""
     stats = {"tanks": 0, "twins_dropped": 0, "untagged_dropped": 0}
 
     def keep(props):
         return "tanks" if props.get("man_made") == "storage_tank" else None
 
-    return _read_derived_areas(snap, "derived-tanks.geojson", keep, stats)
+    return _read_derived_areas_geoms(snap, "derived-tanks.geojson", keep, stats)
 
 
-def read_agri_points(snap):
-    """Active-agriculture ring points (derived-agri.geojson).
+def read_tank_points(snap):
+    """Mapped-tank source points (backwards-compatible wrapper)."""
+    _rings, pts, stats = read_tank_geoms(snap)
+    return pts, stats
 
-    Keeps landuse=farmland + farmyard only (verified 2026-09-12: 1545
-    + 284 areas); meadow/orchard/untagged features are dropped by the
-    keeper, closed-way twins by the shared reader. Returns ([(lon,
-    lat)], stats).
-    """
+
+def read_agri_geoms(snap):
+    """Active-agriculture outer rings + points (derived-agri.geojson)."""
     stats = {"farmland": 0, "farmyard": 0, "twins_dropped": 0,
              "untagged_dropped": 0}
 
@@ -307,7 +361,13 @@ def read_agri_points(snap):
             return "farmyard"
         return None
 
-    return _read_derived_areas(snap, "derived-agri.geojson", keep, stats)
+    return _read_derived_areas_geoms(snap, "derived-agri.geojson", keep, stats)
+
+
+def read_agri_points(snap):
+    """Active-agriculture ring points (backwards-compatible wrapper)."""
+    _rings, pts, stats = read_agri_geoms(snap)
+    return pts, stats
 
 
 def dedupe_cells(points, cell_m=DEDUPE_M):
@@ -438,24 +498,27 @@ def write_points(outdir, layer, points):
 
 
 def build_all(snap, grid):
-    """Source points -> per-layer byte masters. Returns ({layer: bytes}, pts)."""
+    """Source geoms -> per-layer byte masters. Returns ({layer: bytes}, pts)."""
     t0 = time.time()
     print("brownsoil: reading derived-soil.geojson...", flush=True)
-    soil_pts, soil_stats = read_brownfield_points(snap)
-    print("brownsoil=%s raw_pts=%d" % (soil_stats, len(soil_pts)), flush=True)
+    soil_rings, soil_pts, soil_stats = read_brownfield_geoms(snap)
+    print("brownsoil=%s rings=%d raw_pts=%d" % (
+        soil_stats, len(soil_rings), len(soil_pts)), flush=True)
     print("oiltank: reading derived-tanks.geojson...", flush=True)
-    tank_pts, tank_stats = read_tank_points(snap)
-    print("oiltank=%s raw_pts=%d" % (tank_stats, len(tank_pts)), flush=True)
+    tank_rings, tank_pts, tank_stats = read_tank_geoms(snap)
+    print("oiltank=%s rings=%d raw_pts=%d" % (
+        tank_stats, len(tank_rings), len(tank_pts)), flush=True)
     print("agriland: reading derived-agri.geojson...", flush=True)
-    agri_pts, agri_stats = read_agri_points(snap)
-    print("agriland=%s raw_pts=%d" % (agri_stats, len(agri_pts)), flush=True)
+    agri_rings, agri_pts, agri_stats = read_agri_geoms(snap)
+    print("agriland=%s rings=%d raw_pts=%d" % (
+        agri_stats, len(agri_rings), len(agri_pts)), flush=True)
 
     print("dijkstra: brownsoil...", flush=True)
-    d_soil = dijkstra_km(grid, cells_of_points(grid, soil_pts))
+    d_soil = dijkstra_km(grid, cells_of_geoms(grid, soil_rings, soil_pts))
     print("dijkstra: oiltank...", flush=True)
-    d_tank = dijkstra_km(grid, cells_of_points(grid, tank_pts))
+    d_tank = dijkstra_km(grid, cells_of_geoms(grid, tank_rings, tank_pts))
     print("dijkstra: agriland...", flush=True)
-    d_agri = dijkstra_km(grid, cells_of_points(grid, agri_pts))
+    d_agri = dijkstra_km(grid, cells_of_geoms(grid, agri_rings, agri_pts))
     print("fields ready (%.1fs)" % (time.time() - t0), flush=True)
 
     out = {}

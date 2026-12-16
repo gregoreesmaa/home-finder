@@ -138,3 +138,19 @@ def test_ts_cal_matches_py_cal():
     py = G.G08A_CAL
     assert flat["wildfire"]["halfM"] == py["wildfire"]["half_m"]
     assert flat["wildfire"]["sigma"] == py["wildfire"]["sigma"]
+
+
+def test_polygon_interior_filled_and_edges_densified():
+    # Large ~500m x 500m forest square: interior cell must score 0 (not hollow).
+    g = tiny_grid(n=9, step=75.0)
+    lon0, lat0 = g.center_of(1 * g.cols + 1)
+    lon1, lat1 = g.center_of(7 * g.cols + 7)
+    ring = [(lon0, lat0), (lon1, lat0), (lon1, lat1), (lon0, lat1), (lon0, lat0)]
+    cells = G.cells_of_geoms(g, [ring], [])
+    center = 4 * g.cols + 4
+    assert center in cells
+    d = G.dijkstra_km(g, cells)
+    scores = G.score_distance(d, G.G08A_CAL["wildfire"]["half_m"])
+    assert scores[center] == 0
+    # Edge midpoint cell (densified) must also be stamped.
+    assert (1 * g.cols + 4) in cells

@@ -209,6 +209,11 @@ export const LAYER_CATEGORY: Record<LayerId, AggregateCategory> = {
   agrifield: "environment",
   kirikukellad: "environment",
   kajakad: "environment",
+  vibration: "environment",
+  lowspec: "environment",
+  flightcorr: "environment",
+  darksky: "environment",
+  coolisland: "environment",
   // utilities (14 calibrated + 1 applier gap)
   windsolar: "utilities",
   fiber: "utilities",
@@ -405,6 +410,11 @@ export const DEFAULT_WEIGHTS: Record<LayerId, number> = {
   agrifield: 0.75, // Broader farm-proximity layer overlapping agriland drift; kept lower to avoid double counting.
   kirikukellad: 0.5, // Sunday bell nuisance affects only a few streets.
   kajakad: 0.5, // Gull noise/litter is a hyper-local nuisance.
+  vibration: 1, // Rail/heavy-road ground vibration proxy affects sleep and structural comfort near corridors.
+  lowspec: 0.75, // Low-frequency industrial/heavy-corridor rumble proxy; moderate to limit overlap with noise/vibration.
+  flightcorr: 1, // Runway/approach-axis flight corridor proxy is a distinct overhead-noise nuisance.
+  darksky: 0.5, // Mapped street-light density proxy for night-sky darkness; niche livability preference.
+  coolisland: 1, // Built-density + green-cooling urban heat-island proxy shapes summer comfort.
   // ---- utilities ----
   windsolar: 0.5, // Wind/solar-farm noise and shadowing concern mainly rural-edge buyers; irrelevant in the city.
   fiber: 1.5, // Reported >=1000 Mbit/s coverage is decisive for remote workers, table stakes otherwise.

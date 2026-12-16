@@ -231,6 +231,11 @@ export const STATIC_LAYER_IDS: LayerId[] = [
   "aed",
   "raamatukapid",
   "kalmistu",
+  "vibration",
+  "lowspec",
+  "flightcorr",
+  "darksky",
+  "coolisland",
 ];
 
 /** Temporal class per layer id (built from the three pinned lists). */

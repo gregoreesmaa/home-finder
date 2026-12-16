@@ -371,6 +371,12 @@ describe("layer registry", () => {
       // paramIds empty, parameters4 namespace, honest-empty until
       // the operator pull).
       "outage",
+      // GENV-HOOK: environmental-exposure proxy rasters.
+      "vibration",
+      "lowspec",
+      "flightcorr",
+      "darksky",
+      "coolisland",
     ]);
     expect(LAYERS.find((l) => l.id === "parks")?.paramIds).toEqual([19]);
     expect(LAYERS.find((l) => l.id === "transit")?.paramIds).toEqual([15]);

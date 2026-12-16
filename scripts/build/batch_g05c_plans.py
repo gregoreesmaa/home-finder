@@ -534,10 +534,12 @@ def score_distance(d_km, half_m):
 
 
 def score_area_cells(grid, acc, half):
-    """Saturating viewpoint score 100*S/(S+half); desert stays 255."""
+    """Saturating viewpoint score 100*S/(S+half); below 3 / desert stays 255."""
     out = bytearray(255 for _ in range(grid.cols * grid.rows))
     for k, s in acc.items():
-        out[k] = max(0, min(100, int(round(area_score(s, half)))))
+        sc = area_score(s, half)
+        if sc >= 3:
+            out[k] = min(100, int(round(sc)))
     return out
 
 

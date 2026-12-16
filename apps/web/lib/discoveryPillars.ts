@@ -79,8 +79,16 @@ export const DISCOVERY_PILLAR_DEFS: readonly DiscoveryPillarDef[] = [
     label: "Vaikus, õhk ja unekvaliteet",
     shortLabel: "Vaikus ja õhk",
     description:
-      "Madal liiklusmüra, rahulikud rajad, lõhnaallikatest eemalolek ja vähene ärihäiring.",
-    layers: ["noise", "commbleed", "odorsrc", "trailprivacy"],
+      "Madal liiklusmüra, vibratsioon, lennukoridorid, rahulikud rajad, lõhnaallikatest eemalolek ja vähene ärihäiring.",
+    layers: [
+      "noise",
+      "commbleed",
+      "odorsrc",
+      "trailprivacy",
+      "vibration",
+      "lowspec",
+      "flightcorr",
+    ],
     defaultWeight: 1.0,
   },
   {
@@ -88,12 +96,14 @@ export const DISCOVERY_PILLAR_DEFS: readonly DiscoveryPillarDef[] = [
     label: "Tänavaruum, valgus ja mikrokliima",
     shortLabel: "Tänavaruum",
     description:
-      "Taevaavatus, tuulekaitse, miljööväärtus ja sademevee kuivendus.",
+      "Taevaavatus, tuulekaitse, suvine jahedus, pime öötaevas, miljööväärtus ja sademevee kuivendus.",
     layers: [
       "dayopen",
       "windtunnel",
       "heritage",
       "drainage",
+      "coolisland",
+      "darksky",
     ],
     defaultWeight: 0.85,
   },

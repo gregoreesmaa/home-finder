@@ -240,16 +240,41 @@ def _iter_features(path):
     return [x for x in feats if isinstance(x, dict)]
 
 
-def _stride_ring(ring, per=25):
-    pts = [(c[0], c[1]) for c in ring]
-    return pts[:: max(1, len(pts) // per)]
+def _flat_coords(coords):
+    """Yield every (lon, lat) pair of a nested geojson coordinate array."""
+    if isinstance(coords, (list, tuple)) and len(coords) >= 2 and \
+            all(isinstance(c, (int, float)) for c in coords[:2]):
+        yield (coords[0], coords[1])
+        return
+    if isinstance(coords, (list, tuple)):
+        for c in coords:
+            yield from _flat_coords(c)
+
+
+def _bbox_center(coords):
+    """Bbox centre of a polygon/line coordinate array (one service unit).
+
+    Matches batch_g17_b.py: a half=1 count kernel needs one centroid per
+    polygon so a single jäätmejaam polygon does not emit 10-22 ring
+    vertices and saturate the kernel.
+    """
+    lons = []
+    lats = []
+    for lon, lat in _flat_coords(coords):
+        lons.append(lon)
+        lats.append(lat)
+    if not lons:
+        return None
+    return ((min(lons) + max(lons)) / 2.0, (min(lats) + max(lats)) / 2.0)
 
 
 def read_source_points(waste_path, keep, key):
-    """Kept dots from a waste geojson extract (points + ring samples).
+    """Kept dots from a waste geojson extract (points + polygon centroids).
 
-    Points feed directly; polygons feed stride-sampled outer rings
-    (jäätmejaamad are areas — a count kernel only needs the shape).
+    Points feed directly; polygons and lines collapse to one bbox centre
+    per polygon/feature so a single jäätmejaam does not emit 10-22 ring
+    samples into a half=1 count kernel, and LineString/MultiPolygon duals
+    collapse to the same centre for dedupe_cells.
     Returns ([(lon, lat)], stats).
     """
     pts = []
@@ -268,14 +293,19 @@ def read_source_points(waste_path, keep, key):
             pts.append((coords[0], coords[1]))
             stats[key] += 1
         elif gtype == "LineString":
-            co = [(c[0], c[1]) for c in coords]
-            pts.extend(_stride_ring(co))
+            c = _bbox_center(coords)
+            if c is None:
+                stats["dropped"] += 1
+                continue
+            pts.append(c)
             stats[key] += 1
         elif gtype in ("Polygon", "MultiPolygon"):
-            rings = [coords[0]] if gtype == "Polygon" \
-                else [p[0] for p in coords if p]
+            rings = [coords] if gtype == "Polygon" \
+                else [p for p in coords if p]
             for ring in rings:
-                pts.extend(_stride_ring(ring))
+                c = _bbox_center(ring)
+                if c is not None:
+                    pts.append(c)
             stats[key] += 1
         else:
             stats["dropped"] += 1

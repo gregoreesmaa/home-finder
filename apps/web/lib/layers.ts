@@ -892,6 +892,16 @@ import {
   isOutageLayerId,
   outageBonusSpecFor,
 } from "./layers_p4_outage";
+// GENV-HOOK (#124): environmental-exposure proxy tables (p234 vibration,
+// p408 lowspec, p445 flightcorr, p63 darksky, p181 coolisland) live in
+// ./layers_genv (self-contained, no runtime cycle).
+import {
+  GENV_DECAY_KM,
+  GENV_LAYERS,
+  GENV_TAGS,
+  genvBonusSpec,
+  type GenvLayerId,
+} from "./layers_genv";
 
 export type LayerId =
   | "parks"
@@ -1109,7 +1119,10 @@ export type LayerId =
   // DELAY-HOOK (#629): delay band ids (./layers_p4_delay,
   // harvested typical-delay corridors, polygons-only, no
   // parameters3 id).
-  | DelayLayerId;
+  | DelayLayerId
+  // GENV-HOOK (#124): environmental-exposure proxy ids (./layers_genv:
+  // p234 vibration, p408 lowspec, p445 flightcorr, p63 darksky, p181 coolisland).
+  | GenvLayerId;
 
 export interface BBoxLike {
   minlon: number;
@@ -1421,6 +1434,8 @@ const DECAY_KM: Record<LayerId, number> = {
   // OUTAGE-HOOK (#729): outage radius (see layers_p4_outage.ts
   // OUTAGE_DECAY — city-grain window, 15 km).
   ...OUTAGE_DECAY,
+  // GENV-HOOK (#124): environmental-exposure proxy radii (see layers_genv.ts GENV_DECAY_KM).
+  ...GENV_DECAY_KM,
 };
 
 /** Meaningful influence radius in km: drives scoring decay and the map field. */
@@ -1741,6 +1756,9 @@ export const LAYERS: LayerDef[] = [
   // id — parameters3 p9 is an inspection-group fact) from
   // ./layers_p4_outage.
   ...OUTAGE_LAYERS,
+  // GENV-HOOK (#124): environmental-exposure proxy defs (p234/p408/p445/p63/p181)
+  // from ./layers_genv.
+  ...GENV_LAYERS,
 ];
 
 /**
@@ -1979,6 +1997,8 @@ const TAGS: Record<LayerId, string> = {
   // OUTAGE-HOOK (#729): outage source note (see
   // layers_p4_outage.ts OUTAGE_TAGS — prose, NOT an Overpass fragment).
   ...OUTAGE_TAGS,
+  // GENV-HOOK (#124): environmental-exposure source queries (see layers_genv.ts GENV_TAGS).
+  ...GENV_TAGS,
 };
 
 /** Overpass QL for the layer inside the bbox (south,west,north,east). */
@@ -2516,6 +2536,8 @@ export function bonusSpecFor(layer: LayerId): BonusSpec {
   if (isViirsLayerId(layer)) return viirsBonusSpecFor(layer);
   // OUTAGE-HOOK (#729): outage spec lives in ./layers_p4_outage.
   if (isOutageLayerId(layer)) return outageBonusSpecFor(layer);
+  // GENV-HOOK (#124): environmental-exposure proxy specs live in ./layers_genv.
+  if (layer in GENV_DECAY_KM) return genvBonusSpec(layer as GenvLayerId);
   throw new Error(`unknown layer: ${layer}`);
 }
 

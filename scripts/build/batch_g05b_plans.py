@@ -188,6 +188,69 @@ DEDUPE_LON = 0.0004
 DEDUPE_LAT = 0.0002
 
 
+def _bbox_center(coords):
+    """Bbox-center representative of a ring list (one vote per site)."""
+    xs = [c[0] for ring in coords for c in ring]
+    ys = [c[1] for ring in coords for c in ring]
+    if not xs or not ys:
+        return None
+    return ((min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2)
+
+
+def read_site_points(poi_path, pred):
+    """One representative point per kept site from an osmium export.
+
+    Points feed directly; Polygon/MultiPolygon features collapse to
+    their bbox center (ONE vote per site); CLOSED LineString rings
+    collapse to the same bbox center, so the export's LineString /
+    MultiPolygon duals of one closed way merge in dedupe_points below
+    (walk_raster's midpoint representative would strand large-site duals
+    >20 m apart). Genuinely OPEN tagged lines (rare) feed their midpoint.
+    Returns ([(lon, lat, 1.0)], stats). Never throws on junk.
+    """
+    feats = kept = dropped = 0
+    out = []
+    with open(poi_path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip().rstrip(",")
+            if not line.startswith("{"):
+                continue
+            try:
+                feat = json.loads(line)
+            except ValueError:
+                continue
+            if feat.get("type") != "Feature":
+                continue
+            feats += 1
+            props = feat.get("properties") or {}
+            if not pred(props):
+                dropped += 1
+                continue
+            geom = feat.get("geometry") or {}
+            gtype = geom.get("type")
+            coords = geom.get("coordinates")
+            pt = None
+            if gtype == "Point" and isinstance(coords, list) and len(coords) >= 2:
+                pt = (float(coords[0]), float(coords[1]))
+            elif gtype == "MultiPolygon" and isinstance(coords, list):
+                pt = _bbox_center([p[0] for p in coords if p])
+            elif gtype == "Polygon" and isinstance(coords, list):
+                pt = _bbox_center([coords[0]] if coords else [])
+            elif gtype == "LineString" and isinstance(coords, list) and coords:
+                co = [(c[0], c[1]) for c in coords]
+                if len(co) > 1 and co[0] == co[-1]:
+                    pt = _bbox_center([co])  # closed ring: same center as its MP twin
+                else:
+                    mid = co[len(co) // 2]
+                    pt = (float(mid[0]), float(mid[1]))
+            if pt is None:
+                dropped += 1
+                continue
+            kept += 1
+            out.append((pt[0], pt[1], 1.0))
+    return out, {"features": feats, "kept": kept, "dropped": dropped}
+
+
 def dedupe_points(feats):
     """Collapse co-located points (~20 m cells, first wins).
 
@@ -228,7 +291,7 @@ def build_count_field(grid, half, sigma, poi_path, pred, name):
     fenced pits sit where the foot graph has no vertices — walk
     stamping leaves holes AT the facilities, moorage #154 story).
     """
-    raw, stats = wr.resolve_pois(poi_path, pred)
+    raw, stats = read_site_points(poi_path, pred)
     feats = dedupe_points(raw)
     cutoff_km = 4.0 * sigma
     acc = {}

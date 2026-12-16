@@ -171,6 +171,28 @@ export function isWater(lon: number, lat: number): boolean {
   return true;
 }
 
+function axisBounds(
+  minVal: number,
+  maxVal: number,
+  gridMin: number,
+  span: number,
+  count: number,
+): [number, number] | null {
+  if (span === 0) {
+    return gridMin >= minVal && gridMin <= maxVal ? [0, count - 1] : null;
+  }
+  let lo: number;
+  let hi: number;
+  if (span > 0) {
+    lo = Math.max(0, Math.floor(((minVal - gridMin) / span) * count - 0.5));
+    hi = Math.min(count - 1, Math.ceil(((maxVal - gridMin) / span) * count - 0.5));
+  } else {
+    lo = Math.max(0, Math.floor(((maxVal - gridMin) / span) * count - 0.5));
+    hi = Math.min(count - 1, Math.ceil(((minVal - gridMin) / span) * count - 0.5));
+  }
+  return lo <= hi ? [lo, hi] : null;
+}
+
 /**
  * Per-cell water flags for an aggregate grid (cell centers tested),
  * same length as field.mean / cols*rows. Memoise per view in the
@@ -182,14 +204,105 @@ export function waterMaskFor(grid: {
   bbox: BBoxLike;
 }): Uint8Array {
   const { cols, rows, bbox } = grid;
-  const out = new Uint8Array(cols * rows);
+  const total = cols * rows;
+  const out = new Uint8Array(total);
+  if (
+    total === 0 ||
+    !Number.isFinite(bbox.minlon) ||
+    !Number.isFinite(bbox.maxlon) ||
+    !Number.isFinite(bbox.minlat) ||
+    !Number.isFinite(bbox.maxlat)
+  ) {
+    return out;
+  }
+
+  const spanLon = bbox.maxlon - bbox.minlon;
+  const spanLat = bbox.maxlat - bbox.minlat;
+  const lons = new Float64Array(cols);
+  const lats = new Float64Array(rows);
+  for (let ix = 0; ix < cols; ix++) {
+    lons[ix] = bbox.minlon + ((ix + 0.5) / cols) * spanLon;
+  }
   for (let iy = 0; iy < rows; iy++) {
-    const lat = bbox.minlat + ((iy + 0.5) / rows) * (bbox.maxlat - bbox.minlat);
-    for (let ix = 0; ix < cols; ix++) {
-      const lon =
-        bbox.minlon + ((ix + 0.5) / cols) * (bbox.maxlon - bbox.minlon);
-      if (isWater(lon, lat)) out[iy * cols + ix] = 1;
+    lats[iy] = bbox.minlat + ((iy + 0.5) / rows) * spanLat;
+  }
+
+  // Start as sea (1). Land rings clear to land (0); lake rings mark
+  // land cells as lake-water (2); lake holes restore lake-water back
+  // to land (0); remaining 2s finalize to water (1).
+  out.fill(1);
+
+  for (let r = 0; r < LAND.length; r++) {
+    const e = LAND[r];
+    const xb = axisBounds(e.minlon, e.maxlon, bbox.minlon, spanLon, cols);
+    if (!xb) continue;
+    const yb = axisBounds(e.minlat, e.maxlat, bbox.minlat, spanLat, rows);
+    if (!yb) continue;
+    const [ix0, ix1] = xb;
+    const [iy0, iy1] = yb;
+    const ring = e.ring;
+    for (let iy = iy0; iy <= iy1; iy++) {
+      const lat = lats[iy];
+      if (lat < e.minlat || lat > e.maxlat) continue;
+      const rowOff = iy * cols;
+      for (let ix = ix0; ix <= ix1; ix++) {
+        const idx = rowOff + ix;
+        if (out[idx] === 0) continue;
+        const lon = lons[ix];
+        if (lon < e.minlon || lon > e.maxlon) continue;
+        if (pointInRing(lon, lat, ring)) out[idx] = 0;
+      }
     }
+  }
+
+  for (let r = 0; r < LAKES.length; r++) {
+    const e = LAKES[r];
+    const xb = axisBounds(e.minlon, e.maxlon, bbox.minlon, spanLon, cols);
+    if (!xb) continue;
+    const yb = axisBounds(e.minlat, e.maxlat, bbox.minlat, spanLat, rows);
+    if (!yb) continue;
+    const [ix0, ix1] = xb;
+    const [iy0, iy1] = yb;
+    const ring = e.ring;
+    for (let iy = iy0; iy <= iy1; iy++) {
+      const lat = lats[iy];
+      if (lat < e.minlat || lat > e.maxlat) continue;
+      const rowOff = iy * cols;
+      for (let ix = ix0; ix <= ix1; ix++) {
+        const idx = rowOff + ix;
+        if (out[idx] !== 0) continue;
+        const lon = lons[ix];
+        if (lon < e.minlon || lon > e.maxlon) continue;
+        if (pointInRing(lon, lat, ring)) out[idx] = 2;
+      }
+    }
+  }
+
+  for (let r = 0; r < LAKE_HOLES.length; r++) {
+    const h = LAKE_HOLES[r];
+    const xb = axisBounds(h.minlon, h.maxlon, bbox.minlon, spanLon, cols);
+    if (!xb) continue;
+    const yb = axisBounds(h.minlat, h.maxlat, bbox.minlat, spanLat, rows);
+    if (!yb) continue;
+    const [ix0, ix1] = xb;
+    const [iy0, iy1] = yb;
+    const ring = h.ring;
+    for (let iy = iy0; iy <= iy1; iy++) {
+      const lat = lats[iy];
+      if (lat < h.minlat || lat > h.maxlat) continue;
+      const rowOff = iy * cols;
+      for (let ix = ix0; ix <= ix1; ix++) {
+        const idx = rowOff + ix;
+        if (out[idx] !== 2) continue;
+        const lon = lons[ix];
+        if (lon < h.minlon || lon > h.maxlon) continue;
+        if (pointInRing(lon, lat, ring)) out[idx] = 0;
+      }
+    }
+  }
+
+  for (let k = 0; k < total; k++) {
+    if (out[k] === 2) out[k] = 1;
   }
   return out;
 }

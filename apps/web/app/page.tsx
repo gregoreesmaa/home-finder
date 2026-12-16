@@ -1,12 +1,14 @@
 "use client";
 
 import {
+  memo,
   useCallback,
   useDeferredValue,
   useEffect,
   useMemo,
   useRef,
   useState,
+  type ChangeEvent,
 } from "react";
 import Link from "next/link";
 import "maplibre-gl/dist/maplibre-gl.css";
@@ -140,6 +142,9 @@ function viewportScaleForSubBbox(
 }
 
 const MAX_FETCH_CONCURRENCY = 12;
+const PROGRESSIVE_FLUSH_BATCH = 8;
+const PROGRESSIVE_FLUSH_MS = 300;
+const FEED_CACHE_MAX = 200;
 const STORE_KEY = "hf-discovery-v1";
 const MAX_PINNED = 3;
 
@@ -162,6 +167,34 @@ interface LayerFeed {
   title: string;
   points?: LayerPoint[];
   raster?: StandardRaster;
+}
+
+const FEED_CACHE = new Map<string, LayerFeed>();
+
+function feedBboxKey(bbox: BBoxLike): string {
+  return `${bbox.minlon.toFixed(4)},${bbox.minlat.toFixed(4)},${bbox.maxlon.toFixed(4)},${bbox.maxlat.toFixed(4)}`;
+}
+
+function getCachedFeed(key: string): LayerFeed | undefined {
+  const hit = FEED_CACHE.get(key);
+  if (hit !== undefined) {
+    // Refresh insertion order for LRU eviction.
+    FEED_CACHE.delete(key);
+    FEED_CACHE.set(key, hit);
+  }
+  return hit;
+}
+
+function setCachedFeed(key: string, feed: LayerFeed): void {
+  if (FEED_CACHE.has(key)) {
+    FEED_CACHE.delete(key);
+  } else if (FEED_CACHE.size >= FEED_CACHE_MAX) {
+    const oldestKey = FEED_CACHE.keys().next().value;
+    if (oldestKey !== undefined) {
+      FEED_CACHE.delete(oldestKey);
+    }
+  }
+  FEED_CACHE.set(key, feed);
 }
 
 interface PinnedSpot {
@@ -468,6 +501,590 @@ function formatWeight(w: number): string {
   return `×${Number(w.toFixed(2))}`;
 }
 
+interface PresetBarProps {
+  activePreset: string | null;
+  onApplyPreset: (presetId: string) => void;
+}
+
+const PresetBar = memo(function PresetBar({
+  activePreset,
+  onApplyPreset,
+}: PresetBarProps) {
+  return (
+    <section aria-label="Profiilid">
+      <div
+        style={{
+          fontSize: "0.72rem",
+          fontWeight: 700,
+          textTransform: "uppercase",
+          letterSpacing: "0.04em",
+          color: "#64748b",
+          marginBottom: 6,
+        }}
+      >
+        Profiilid
+      </div>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+        {DISCOVERY_PRESETS.map((preset) => {
+          const isActive = activePreset === preset.id;
+          return (
+            <button
+              key={preset.id}
+              type="button"
+              title={preset.description}
+              aria-pressed={isActive}
+              onClick={() => onApplyPreset(preset.id)}
+              style={{
+                padding: "5px 9px",
+                fontSize: "0.77rem",
+                lineHeight: 1.25,
+                borderRadius: 8,
+                border: isActive
+                  ? "1.5px solid #15803d"
+                  : "1px solid #cbd5e1",
+                background: isActive ? "#15803d" : "#ffffff",
+                color: isActive ? "#ffffff" : "#1e293b",
+                fontWeight: isActive ? 600 : 500,
+                cursor: "pointer",
+                textAlign: "left",
+              }}
+            >
+              {preset.label}
+            </button>
+          );
+        })}
+      </div>
+    </section>
+  );
+});
+
+interface PillarSliderRowProps {
+  id: DiscoveryPillarId;
+  label: string;
+  description: string;
+  defaultWeight: number;
+  weight: number;
+  onToggle: (id: DiscoveryPillarId, fallback: number) => void;
+  onWeightChange: (id: DiscoveryPillarId, value: number) => void;
+}
+
+const PillarSliderRow = memo(function PillarSliderRow({
+  id,
+  label,
+  description,
+  defaultWeight,
+  weight,
+  onToggle,
+  onWeightChange,
+}: PillarSliderRowProps) {
+  const checked = weight > 0;
+  const handleToggle = useCallback(() => {
+    onToggle(id, defaultWeight);
+  }, [onToggle, id, defaultWeight]);
+  const handleRangeChange = useCallback(
+    (e: ChangeEvent<HTMLInputElement>) => {
+      onWeightChange(id, Number(e.target.value));
+    },
+    [onWeightChange, id],
+  );
+
+  return (
+    <div
+      style={{
+        padding: "8px 10px",
+        borderRadius: 8,
+        border: "1px solid #e2e8f0",
+        background: checked ? "#ffffff" : "#f8fafc",
+        opacity: checked ? 1 : 0.72,
+      }}
+    >
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 6,
+        }}
+      >
+        <label
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 6,
+            fontSize: "0.82rem",
+            fontWeight: 600,
+            color: "#0f172a",
+            cursor: "pointer",
+          }}
+        >
+          <input
+            type="checkbox"
+            checked={checked}
+            aria-label={`${label} sees/väljas`}
+            onChange={handleToggle}
+          />
+          <span>{label}</span>
+        </label>
+        <span
+          style={{
+            fontSize: "0.75rem",
+            fontWeight: 600,
+            fontVariantNumeric: "tabular-nums",
+            padding: "1px 6px",
+            borderRadius: 999,
+            background: checked ? "#f1f5f9" : "#e2e8f0",
+            color: checked ? "#0f172a" : "#64748b",
+            flexShrink: 0,
+          }}
+        >
+          {formatWeight(weight)}
+        </span>
+      </div>
+      <p
+        style={{
+          fontSize: "0.72rem",
+          lineHeight: 1.32,
+          color: "#64748b",
+          margin: "3px 0 6px 20px",
+        }}
+      >
+        {description}
+      </p>
+      <div style={{ paddingLeft: 20 }}>
+        <input
+          type="range"
+          min={0}
+          max={2}
+          step={0.25}
+          value={weight}
+          aria-label={`${label} kaal`}
+          onChange={handleRangeChange}
+          style={{ width: "100%", accentColor: "#15803d" }}
+        />
+      </div>
+    </div>
+  );
+});
+
+interface InspectorCardProps {
+  inspection: DiscoveryCellInspection;
+  hasPinned: boolean;
+  isPinned: boolean;
+  pinnedCount: number;
+  onClose: () => void;
+  onPin: () => void;
+}
+
+const InspectorCard = memo(function InspectorCard({
+  inspection,
+  hasPinned,
+  isPinned,
+  pinnedCount,
+  onClose,
+  onPin,
+}: InspectorCardProps) {
+  const tone = scoreTone(inspection.score);
+  const pinDisabled = isPinned || pinnedCount >= MAX_PINNED;
+
+  return (
+    <section
+      aria-label="Miks see koht?"
+      style={{
+        position: "absolute",
+        top: 12,
+        right: 12,
+        width: 336,
+        maxWidth: "calc(100vw - 24px)",
+        maxHeight: hasPinned ? "calc(100vh - 220px)" : "calc(100vh - 24px)",
+        overflowY: "auto",
+        zIndex: 20,
+        background: "rgba(255, 255, 255, 0.97)",
+        border: "1px solid #e2e8f0",
+        borderRadius: 12,
+        padding: "12px 14px",
+        boxShadow: "0 8px 28px rgba(15, 23, 42, 0.16)",
+        backdropFilter: "blur(8px)",
+        display: "flex",
+        flexDirection: "column",
+        gap: 10,
+      }}
+    >
+      {/* Card header */}
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          gap: 8,
+        }}
+      >
+        <strong style={{ fontSize: "0.92rem", color: "#0f172a" }}>
+          Miks see koht?
+        </strong>
+        <button
+          type="button"
+          aria-label="Sulge inspektor"
+          onClick={onClose}
+          style={{
+            padding: "2px 8px",
+            fontSize: "0.9rem",
+            borderRadius: 6,
+            border: "1px solid #e2e8f0",
+            background: "#f8fafc",
+            color: "#475569",
+          }}
+        >
+          ×
+        </button>
+      </div>
+
+      {/* Score badge + coordinates + known layers */}
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          gap: 10,
+          padding: "8px 10px",
+          borderRadius: 10,
+          background: "#f8fafc",
+          border: "1px solid #e2e8f0",
+        }}
+      >
+        <div
+          style={{
+            minWidth: 52,
+            textAlign: "center",
+            padding: "6px 8px",
+            borderRadius: 8,
+            background: tone.bg,
+            color: tone.fg,
+            fontWeight: 800,
+            fontSize: "1.25rem",
+            lineHeight: 1,
+            fontVariantNumeric: "tabular-nums",
+          }}
+        >
+          {Math.round(inspection.score)}
+        </div>
+        <div style={{ fontSize: "0.75rem", color: "#475569" }}>
+          <div style={{ fontWeight: 600, color: "#0f172a" }}>
+            {inspection.lat.toFixed(4)}, {inspection.lon.toFixed(4)}
+          </div>
+          <div>{inspection.known} aktiivset kihti · skaala 0–100</div>
+        </div>
+      </div>
+
+      {/* Objective Hazard Floor callout banner */}
+      {inspection.hazardPenalty && (
+        <div
+          role="status"
+          style={{
+            fontSize: "0.75rem",
+            lineHeight: 1.35,
+            padding: "7px 9px",
+            borderRadius: 8,
+            background: "#fef2f2",
+            border: "1px solid #fecaca",
+            color: "#991b1b",
+            fontWeight: 600,
+          }}
+        >
+          Objektiivne ohupiir: {inspection.hazardPenalty.title} (
+          {Math.round(inspection.hazardPenalty.score)}/100) vähendas skoori
+          &minus;{inspection.hazardPenalty.pointsLost} p
+        </div>
+      )}
+
+      {/* 7 pillars with progress bars & delta vs Tallinn median */}
+      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            fontSize: "0.7rem",
+            fontWeight: 700,
+            textTransform: "uppercase",
+            letterSpacing: "0.04em",
+            color: "#64748b",
+          }}
+        >
+          <span>7 sammast</span>
+          <span>skoor · vs mediaan</span>
+        </div>
+        {inspection.pillars.map((p) => {
+          const s = p.score !== null ? Math.round(p.score) : null;
+          const pTone = s !== null ? scoreTone(s) : null;
+          const d = formatDelta(p.delta);
+          return (
+            <div key={p.id} style={{ fontSize: "0.76rem" }}>
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  marginBottom: 2,
+                }}
+              >
+                <span style={{ fontWeight: 500, color: "#1e293b" }}>
+                  {p.shortLabel}
+                </span>
+                <span
+                  style={{
+                    fontVariantNumeric: "tabular-nums",
+                    display: "inline-flex",
+                    gap: 6,
+                  }}
+                >
+                  <strong style={{ color: "#0f172a" }}>
+                    {s !== null ? s : "—"}
+                  </strong>
+                  <span
+                    style={{
+                      color: d.color,
+                      fontWeight: 600,
+                      minWidth: 28,
+                      textAlign: "right",
+                    }}
+                  >
+                    {d.text}
+                  </span>
+                </span>
+              </div>
+              <div
+                style={{
+                  height: 6,
+                  borderRadius: 999,
+                  background: "#e2e8f0",
+                  overflow: "hidden",
+                }}
+              >
+                {s !== null && pTone && (
+                  <div
+                    style={{
+                      width: `${Math.max(2, Math.min(100, s))}%`,
+                      height: "100%",
+                      borderRadius: 999,
+                      background: pTone.bar,
+                    }}
+                  />
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Weaknesses ("Miks madal / puudused") + Strengths ("Tugevused") */}
+      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        <div>
+          <div
+            style={{
+              fontSize: "0.7rem",
+              fontWeight: 700,
+              textTransform: "uppercase",
+              letterSpacing: "0.04em",
+              color: "#991b1b",
+              marginBottom: 4,
+            }}
+          >
+            Miks madal / puudused
+          </div>
+          {inspection.topWeaknesses.length > 0 ? (
+            <ul
+              style={{
+                listStyle: "none",
+                padding: 0,
+                margin: 0,
+                display: "flex",
+                flexDirection: "column",
+                gap: 3,
+                fontSize: "0.76rem",
+              }}
+            >
+              {inspection.topWeaknesses.map((wk) => (
+                <li
+                  key={wk.id}
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: 6,
+                    color: "#991b1b",
+                    background: "#fef2f2",
+                    padding: "3px 7px",
+                    borderRadius: 6,
+                  }}
+                >
+                  <span>&minus; {wk.title}</span>
+                  <span
+                    style={{
+                      fontVariantNumeric: "tabular-nums",
+                      fontSize: "0.71rem",
+                      fontWeight: 700,
+                      padding: "1px 6px",
+                      borderRadius: 999,
+                      background: "#fee2e2",
+                      color: "#991b1b",
+                      flexShrink: 0,
+                    }}
+                  >
+                    {Math.round(wk.score)}/100
+                  </span>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p style={{ fontSize: "0.75rem", color: "#64748b", margin: 0 }}>
+              Madalaid kihte (&lt; 55) selles kohas ei leitud.
+            </p>
+          )}
+        </div>
+
+        <div>
+          <div
+            style={{
+              fontSize: "0.7rem",
+              fontWeight: 700,
+              textTransform: "uppercase",
+              letterSpacing: "0.04em",
+              color: "#166534",
+              marginBottom: 4,
+            }}
+          >
+            Tugevused
+          </div>
+          {inspection.topStrengths.length > 0 ? (
+            <ul
+              style={{
+                listStyle: "none",
+                padding: 0,
+                margin: 0,
+                display: "flex",
+                flexDirection: "column",
+                gap: 3,
+                fontSize: "0.76rem",
+              }}
+            >
+              {inspection.topStrengths.slice(0, 3).map((st) => (
+                <li
+                  key={st.id}
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: 6,
+                    color: "#166534",
+                    background: "#f0fdf4",
+                    padding: "3px 7px",
+                    borderRadius: 6,
+                  }}
+                >
+                  <span>+ {st.title}</span>
+                  <span
+                    style={{
+                      fontVariantNumeric: "tabular-nums",
+                      fontSize: "0.71rem",
+                      fontWeight: 700,
+                      padding: "1px 6px",
+                      borderRadius: 999,
+                      background: "#dcfce7",
+                      color: "#166534",
+                      flexShrink: 0,
+                    }}
+                  >
+                    {Math.round(st.score)}/100
+                  </span>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p style={{ fontSize: "0.75rem", color: "#64748b", margin: 0 }}>
+              Üksikuid esiletõusvaid tugevusi ei leitud.
+            </p>
+          )}
+        </div>
+      </div>
+
+      {/* Regret / Hazard Warnings */}
+      <div>
+        <div
+          style={{
+            fontSize: "0.7rem",
+            fontWeight: 700,
+            textTransform: "uppercase",
+            letterSpacing: "0.04em",
+            color: "#64748b",
+            marginBottom: 4,
+          }}
+        >
+          Hoiatused
+        </div>
+        {inspection.regretFlags.length > 0 ? (
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+            {inspection.regretFlags.map((flag) => {
+              const severe = flag.score < 25;
+              return (
+                <span
+                  key={flag.id}
+                  style={{
+                    fontSize: "0.72rem",
+                    padding: "3px 7px",
+                    borderRadius: 6,
+                    background: severe ? "#fee2e2" : "#fef3c7",
+                    color: severe ? "#991b1b" : "#92400e",
+                    border: severe
+                      ? "1px solid #fecaca"
+                      : "1px solid #fde68a",
+                    fontWeight: 500,
+                  }}
+                >
+                  ⚠ {flag.warning} ({Math.round(flag.score)})
+                </span>
+              );
+            })}
+          </div>
+        ) : (
+          <div
+            style={{
+              fontSize: "0.75rem",
+              color: "#166534",
+              background: "#f0fdf4",
+              border: "1px solid #bbf7d0",
+              borderRadius: 6,
+              padding: "4px 8px",
+            }}
+          >
+            Suuri ohumärke ei leitud
+          </div>
+        )}
+      </div>
+
+      {/* Pin to Compare button */}
+      <button
+        type="button"
+        onClick={onPin}
+        disabled={pinDisabled}
+        style={{
+          padding: "7px 10px",
+          fontSize: "0.8rem",
+          fontWeight: 600,
+          borderRadius: 8,
+          border: "1px solid #15803d",
+          background: pinDisabled ? "#f1f5f9" : "#15803d",
+          color: pinDisabled ? "#64748b" : "#ffffff",
+          cursor: pinDisabled ? "default" : "pointer",
+        }}
+      >
+        {isPinned
+          ? "Kinnitatud võrdlusesse"
+          : pinnedCount >= MAX_PINNED
+            ? `Võrdlus täis (${MAX_PINNED}/${MAX_PINNED})`
+            : `Kinnita võrdluseks (${pinnedCount}/${MAX_PINNED})`}
+      </button>
+    </section>
+  );
+});
+
 export default function TallinnDiscoveryPage() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [fetchedBbox, setFetchedBbox] = useState<BBoxLike>(TALLINN_DATA_BBOX);
@@ -554,9 +1171,11 @@ export default function TallinnDiscoveryPage() {
     return () => cancelAnimationFrame(raf);
   }, [sidebarOpen]);
 
-  // Fetch ONLY the curated DISCOVERY_LAYER_IDS with a 12-worker pool.
+  // Fetch ONLY the curated DISCOVERY_LAYER_IDS with a 12-worker pool,
+  // backed by a module-level LRU feed cache and progressive heatmap flushes.
   useEffect(() => {
     let cancelled = false;
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
     const reqId = ++requestRef.current;
     const fresh = () => !cancelled && reqId === requestRef.current;
 
@@ -571,13 +1190,62 @@ export default function TallinnDiscoveryPage() {
     });
 
     const fetchGrid = aggregateGridFor(fetchedBbox, DISCOVERY_MAX_COLS);
+    const bboxKey = feedBboxKey(fetchedBbox);
+    const results: (LayerFeed | null)[] = new Array(eligible.length).fill(null);
+    const pendingIndices: number[] = [];
+    let cachedCount = 0;
+
+    for (let i = 0; i < eligible.length; i++) {
+      const cached = getCachedFeed(`${eligible[i].id}|${bboxKey}`);
+      if (cached) {
+        results[i] = cached;
+        cachedCount += 1;
+      } else {
+        pendingIndices.push(i);
+      }
+    }
+
+    const collectOk = (): LayerFeed[] => {
+      const ok: LayerFeed[] = [];
+      for (const r of results) {
+        if (r) ok.push(r);
+      }
+      return ok;
+    };
+
     setTotalCount(eligible.length);
-    setLoadedCount(0);
+
+    // Full cache hit: render instantaneously with 0 network requests.
+    if (pendingIndices.length === 0) {
+      setLoadedCount(eligible.length);
+      setFeeds(collectOk());
+      setBuilding(false);
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    let done = cachedCount;
+    let nextQueuePos = 0;
+    let dirtySinceFlush = false;
+    let completedSinceFlush = 0;
+
+    setLoadedCount(done);
+    if (cachedCount > 0) {
+      setFeeds(collectOk());
+    }
     setBuilding(true);
 
-    let done = 0;
-    let nextIdx = 0;
-    const results: (LayerFeed | null)[] = new Array(eligible.length).fill(null);
+    const flushFeeds = () => {
+      if (flushTimer) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      if (!fresh() || !dirtySinceFlush) return;
+      dirtySinceFlush = false;
+      completedSinceFlush = 0;
+      setFeeds(collectOk());
+    };
 
     const fetchOne = async (
       l: (typeof eligible)[number],
@@ -636,31 +1304,47 @@ export default function TallinnDiscoveryPage() {
 
     const worker = async () => {
       while (fresh()) {
-        const idx = nextIdx++;
-        if (idx >= eligible.length) return;
-        const outcome = await fetchOne(eligible[idx]);
+        const qPos = nextQueuePos++;
+        if (qPos >= pendingIndices.length) return;
+        const idx = pendingIndices[qPos];
+        const layerMeta = eligible[idx];
+        const outcome = await fetchOne(layerMeta);
         if (!fresh()) return;
-        results[idx] = outcome;
+        if (outcome) {
+          setCachedFeed(`${layerMeta.id}|${bboxKey}`, outcome);
+          results[idx] = outcome;
+          dirtySinceFlush = true;
+        }
         done += 1;
+        completedSinceFlush += 1;
         setLoadedCount(done);
+
+        if (dirtySinceFlush) {
+          if (completedSinceFlush >= PROGRESSIVE_FLUSH_BATCH) {
+            flushFeeds();
+          } else if (!flushTimer) {
+            flushTimer = setTimeout(flushFeeds, PROGRESSIVE_FLUSH_MS);
+          }
+        }
       }
     };
 
-    const poolSize = Math.min(MAX_FETCH_CONCURRENCY, eligible.length);
+    const poolSize = Math.min(MAX_FETCH_CONCURRENCY, pendingIndices.length);
     void Promise.all(Array.from({ length: poolSize }, () => worker())).then(
       () => {
         if (!fresh()) return;
-        const ok: LayerFeed[] = [];
-        for (const r of results) {
-          if (r) ok.push(r);
+        if (flushTimer) {
+          clearTimeout(flushTimer);
+          flushTimer = null;
         }
-        setFeeds(ok);
+        setFeeds(collectOk());
         setBuilding(false);
       },
     );
 
     return () => {
       cancelled = true;
+      if (flushTimer) clearTimeout(flushTimer);
     };
   }, [fetchedBbox]);
 
@@ -730,6 +1414,9 @@ export default function TallinnDiscoveryPage() {
     let cancelled = false;
     let map: { remove: () => void } | null = null;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let hoverRaf: number | null = null;
+    let pendingClientX = 0;
+    let pendingClientY = 0;
     const cam = initialCamera();
 
     (async () => {
@@ -858,14 +1545,16 @@ export default function TallinnDiscoveryPage() {
       const canvas = mapObj.getCanvas();
       canvas.style.cursor = "crosshair";
 
-      canvas.addEventListener("mousemove", (e: MouseEvent) => {
+      const runHoverInspect = () => {
+        hoverRaf = null;
+        if (cancelled) return;
         const tip = tipRef.current;
         const d = discoveryRef.current;
         if (!tip || !d) return;
         const rect = canvas.getBoundingClientRect();
         const ll = mapObj.unproject([
-          e.clientX - rect.left,
-          e.clientY - rect.top,
+          pendingClientX - rect.left,
+          pendingClientY - rect.top,
         ]);
         const hit = inspectDiscoveryCell(
           d,
@@ -881,11 +1570,11 @@ export default function TallinnDiscoveryPage() {
         }
         tip.style.display = "block";
         const left = Math.min(
-          e.clientX - rect.left + 14,
+          pendingClientX - rect.left + 14,
           Math.max(8, rect.width - 280),
         );
         const top = Math.min(
-          e.clientY - rect.top + 14,
+          pendingClientY - rect.top + 14,
           Math.max(8, rect.height - 110),
         );
         tip.style.left = `${left}px`;
@@ -922,9 +1611,21 @@ export default function TallinnDiscoveryPage() {
           );
         }
         tip.textContent = lines.join("\n");
+      };
+
+      canvas.addEventListener("mousemove", (e: MouseEvent) => {
+        pendingClientX = e.clientX;
+        pendingClientY = e.clientY;
+        if (hoverRaf === null) {
+          hoverRaf = requestAnimationFrame(runHoverInspect);
+        }
       });
 
       canvas.addEventListener("mouseleave", () => {
+        if (hoverRaf !== null) {
+          cancelAnimationFrame(hoverRaf);
+          hoverRaf = null;
+        }
         if (tipRef.current) tipRef.current.style.display = "none";
       });
     })();
@@ -932,6 +1633,7 @@ export default function TallinnDiscoveryPage() {
     return () => {
       cancelled = true;
       if (timer) clearTimeout(timer);
+      if (hoverRaf !== null) cancelAnimationFrame(hoverRaf);
       layerRef.current = null;
       mapRef.current = null;
       try {
@@ -1045,6 +1747,10 @@ export default function TallinnDiscoveryPage() {
 
   const removePinnedSpot = useCallback((id: string) => {
     setPinnedSpots((prev) => prev.filter((p) => p.id !== id));
+  }, []);
+
+  const closeInspector = useCallback(() => {
+    setSelectedSpot(null);
   }, []);
 
   const flyToPinned = useCallback((spot: PinnedSpot) => {
@@ -1190,50 +1896,7 @@ export default function TallinnDiscoveryPage() {
           </div>
 
           {/* 5 Presets */}
-          <section aria-label="Profiilid">
-            <div
-              style={{
-                fontSize: "0.72rem",
-                fontWeight: 700,
-                textTransform: "uppercase",
-                letterSpacing: "0.04em",
-                color: "#64748b",
-                marginBottom: 6,
-              }}
-            >
-              Profiilid
-            </div>
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-              {DISCOVERY_PRESETS.map((preset) => {
-                const isActive = activePreset === preset.id;
-                return (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    title={preset.description}
-                    aria-pressed={isActive}
-                    onClick={() => applyPreset(preset.id)}
-                    style={{
-                      padding: "5px 9px",
-                      fontSize: "0.77rem",
-                      lineHeight: 1.25,
-                      borderRadius: 8,
-                      border: isActive
-                        ? "1.5px solid #15803d"
-                        : "1px solid #cbd5e1",
-                      background: isActive ? "#15803d" : "#ffffff",
-                      color: isActive ? "#ffffff" : "#1e293b",
-                      fontWeight: isActive ? 600 : 500,
-                      cursor: "pointer",
-                      textAlign: "left",
-                    }}
-                  >
-                    {preset.label}
-                  </button>
-                );
-              })}
-            </div>
-          </section>
+          <PresetBar activePreset={activePreset} onApplyPreset={applyPreset} />
 
           {/* 7 Pillar controls */}
           <section aria-label="7 elukeskkonna sammast">
@@ -1250,89 +1913,18 @@ export default function TallinnDiscoveryPage() {
               Sammaste kaalud
             </div>
             <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-              {DISCOVERY_PILLAR_DEFS.map((def) => {
-                const w = weights[def.id];
-                const checked = w > 0;
-                return (
-                  <div
-                    key={def.id}
-                    style={{
-                      padding: "8px 10px",
-                      borderRadius: 8,
-                      border: "1px solid #e2e8f0",
-                      background: checked ? "#ffffff" : "#f8fafc",
-                      opacity: checked ? 1 : 0.72,
-                    }}
-                  >
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 6,
-                      }}
-                    >
-                      <label
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          gap: 6,
-                          fontSize: "0.82rem",
-                          fontWeight: 600,
-                          color: "#0f172a",
-                          cursor: "pointer",
-                        }}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          aria-label={`${def.label} sees/väljas`}
-                          onChange={() => togglePillar(def.id, def.defaultWeight)}
-                        />
-                        <span>{def.label}</span>
-                      </label>
-                      <span
-                        style={{
-                          fontSize: "0.75rem",
-                          fontWeight: 600,
-                          fontVariantNumeric: "tabular-nums",
-                          padding: "1px 6px",
-                          borderRadius: 999,
-                          background: checked ? "#f1f5f9" : "#e2e8f0",
-                          color: checked ? "#0f172a" : "#64748b",
-                          flexShrink: 0,
-                        }}
-                      >
-                        {formatWeight(w)}
-                      </span>
-                    </div>
-                    <p
-                      style={{
-                        fontSize: "0.72rem",
-                        lineHeight: 1.32,
-                        color: "#64748b",
-                        margin: "3px 0 6px 20px",
-                      }}
-                    >
-                      {def.description}
-                    </p>
-                    <div style={{ paddingLeft: 20 }}>
-                      <input
-                        type="range"
-                        min={0}
-                        max={2}
-                        step={0.25}
-                        value={w}
-                        aria-label={`${def.label} kaal`}
-                        onChange={(e) =>
-                          updatePillarWeight(def.id, Number(e.target.value))
-                        }
-                        style={{ width: "100%", accentColor: "#15803d" }}
-                      />
-                    </div>
-                  </div>
-                );
-              })}
+              {DISCOVERY_PILLAR_DEFS.map((def) => (
+                <PillarSliderRow
+                  key={def.id}
+                  id={def.id}
+                  label={def.label}
+                  description={def.description}
+                  defaultWeight={def.defaultWeight}
+                  weight={weights[def.id]}
+                  onToggle={togglePillar}
+                  onWeightChange={updatePillarWeight}
+                />
+              ))}
             </div>
           </section>
 
@@ -1618,421 +2210,14 @@ export default function TallinnDiscoveryPage() {
 
         {/* Click-anywhere "Miks see koht?" Inspector Card */}
         {activeInspection && (
-          <section
-            aria-label="Miks see koht?"
-            style={{
-              position: "absolute",
-              top: 12,
-              right: 12,
-              width: 336,
-              maxWidth: "calc(100vw - 24px)",
-              maxHeight:
-                resolvedPinned.length > 0
-                  ? "calc(100vh - 220px)"
-                  : "calc(100vh - 24px)",
-              overflowY: "auto",
-              zIndex: 20,
-              background: "rgba(255, 255, 255, 0.97)",
-              border: "1px solid #e2e8f0",
-              borderRadius: 12,
-              padding: "12px 14px",
-              boxShadow: "0 8px 28px rgba(15, 23, 42, 0.16)",
-              backdropFilter: "blur(8px)",
-              display: "flex",
-              flexDirection: "column",
-              gap: 10,
-            }}
-          >
-            {/* Card header */}
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                gap: 8,
-              }}
-            >
-              <strong style={{ fontSize: "0.92rem", color: "#0f172a" }}>
-                Miks see koht?
-              </strong>
-              <button
-                type="button"
-                aria-label="Sulge inspektor"
-                onClick={() => setSelectedSpot(null)}
-                style={{
-                  padding: "2px 8px",
-                  fontSize: "0.9rem",
-                  borderRadius: 6,
-                  border: "1px solid #e2e8f0",
-                  background: "#f8fafc",
-                  color: "#475569",
-                }}
-              >
-                ×
-              </button>
-            </div>
-
-            {/* Score badge + coordinates + known layers */}
-            {(() => {
-              const tone = scoreTone(activeInspection.score);
-              return (
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 10,
-                    padding: "8px 10px",
-                    borderRadius: 10,
-                    background: "#f8fafc",
-                    border: "1px solid #e2e8f0",
-                  }}
-                >
-                  <div
-                    style={{
-                      minWidth: 52,
-                      textAlign: "center",
-                      padding: "6px 8px",
-                      borderRadius: 8,
-                      background: tone.bg,
-                      color: tone.fg,
-                      fontWeight: 800,
-                      fontSize: "1.25rem",
-                      lineHeight: 1,
-                      fontVariantNumeric: "tabular-nums",
-                    }}
-                  >
-                    {Math.round(activeInspection.score)}
-                  </div>
-                  <div style={{ fontSize: "0.75rem", color: "#475569" }}>
-                    <div style={{ fontWeight: 600, color: "#0f172a" }}>
-                      {activeInspection.lat.toFixed(4)},{" "}
-                      {activeInspection.lon.toFixed(4)}
-                    </div>
-                    <div>
-                      {activeInspection.known} aktiivset kihti · skaala 0–100
-                    </div>
-                  </div>
-                </div>
-              );
-            })()}
-
-            {/* Objective Hazard Floor callout banner */}
-            {activeInspection.hazardPenalty && (
-              <div
-                role="status"
-                style={{
-                  fontSize: "0.75rem",
-                  lineHeight: 1.35,
-                  padding: "7px 9px",
-                  borderRadius: 8,
-                  background: "#fef2f2",
-                  border: "1px solid #fecaca",
-                  color: "#991b1b",
-                  fontWeight: 600,
-                }}
-              >
-                Objektiivne ohupiir: {activeInspection.hazardPenalty.title} (
-                {Math.round(activeInspection.hazardPenalty.score)}/100) vähendas
-                skoori &minus;{activeInspection.hazardPenalty.pointsLost} p
-              </div>
-            )}
-
-            {/* 7 pillars with progress bars & delta vs Tallinn median */}
-            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              <div
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  fontSize: "0.7rem",
-                  fontWeight: 700,
-                  textTransform: "uppercase",
-                  letterSpacing: "0.04em",
-                  color: "#64748b",
-                }}
-              >
-                <span>7 sammast</span>
-                <span>skoor · vs mediaan</span>
-              </div>
-              {activeInspection.pillars.map((p) => {
-                const s = p.score !== null ? Math.round(p.score) : null;
-                const tone = s !== null ? scoreTone(s) : null;
-                const d = formatDelta(p.delta);
-                return (
-                  <div key={p.id} style={{ fontSize: "0.76rem" }}>
-                    <div
-                      style={{
-                        display: "flex",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                        marginBottom: 2,
-                      }}
-                    >
-                      <span style={{ fontWeight: 500, color: "#1e293b" }}>
-                        {p.shortLabel}
-                      </span>
-                      <span
-                        style={{
-                          fontVariantNumeric: "tabular-nums",
-                          display: "inline-flex",
-                          gap: 6,
-                        }}
-                      >
-                        <strong style={{ color: "#0f172a" }}>
-                          {s !== null ? s : "—"}
-                        </strong>
-                        <span
-                          style={{
-                            color: d.color,
-                            fontWeight: 600,
-                            minWidth: 28,
-                            textAlign: "right",
-                          }}
-                        >
-                          {d.text}
-                        </span>
-                      </span>
-                    </div>
-                    <div
-                      style={{
-                        height: 6,
-                        borderRadius: 999,
-                        background: "#e2e8f0",
-                        overflow: "hidden",
-                      }}
-                    >
-                      {s !== null && tone && (
-                        <div
-                          style={{
-                            width: `${Math.max(2, Math.min(100, s))}%`,
-                            height: "100%",
-                            borderRadius: 999,
-                            background: tone.bar,
-                          }}
-                        />
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-
-            {/* Weaknesses ("Miks madal / puudused") + Strengths ("Tugevused") */}
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              <div>
-                <div
-                  style={{
-                    fontSize: "0.7rem",
-                    fontWeight: 700,
-                    textTransform: "uppercase",
-                    letterSpacing: "0.04em",
-                    color: "#991b1b",
-                    marginBottom: 4,
-                  }}
-                >
-                  Miks madal / puudused
-                </div>
-                {activeInspection.topWeaknesses.length > 0 ? (
-                  <ul
-                    style={{
-                      listStyle: "none",
-                      padding: 0,
-                      margin: 0,
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 3,
-                      fontSize: "0.76rem",
-                    }}
-                  >
-                    {activeInspection.topWeaknesses.map((wk) => (
-                      <li
-                        key={wk.id}
-                        style={{
-                          display: "flex",
-                          justifyContent: "space-between",
-                          alignItems: "center",
-                          gap: 6,
-                          color: "#991b1b",
-                          background: "#fef2f2",
-                          padding: "3px 7px",
-                          borderRadius: 6,
-                        }}
-                      >
-                        <span>&minus; {wk.title}</span>
-                        <span
-                          style={{
-                            fontVariantNumeric: "tabular-nums",
-                            fontSize: "0.71rem",
-                            fontWeight: 700,
-                            padding: "1px 6px",
-                            borderRadius: 999,
-                            background: "#fee2e2",
-                            color: "#991b1b",
-                            flexShrink: 0,
-                          }}
-                        >
-                          {Math.round(wk.score)}/100
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                ) : (
-                  <p style={{ fontSize: "0.75rem", color: "#64748b", margin: 0 }}>
-                    Madalaid kihte (&lt; 55) selles kohas ei leitud.
-                  </p>
-                )}
-              </div>
-
-              <div>
-                <div
-                  style={{
-                    fontSize: "0.7rem",
-                    fontWeight: 700,
-                    textTransform: "uppercase",
-                    letterSpacing: "0.04em",
-                    color: "#166534",
-                    marginBottom: 4,
-                  }}
-                >
-                  Tugevused
-                </div>
-                {activeInspection.topStrengths.length > 0 ? (
-                  <ul
-                    style={{
-                      listStyle: "none",
-                      padding: 0,
-                      margin: 0,
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 3,
-                      fontSize: "0.76rem",
-                    }}
-                  >
-                    {activeInspection.topStrengths.slice(0, 3).map((st) => (
-                      <li
-                        key={st.id}
-                        style={{
-                          display: "flex",
-                          justifyContent: "space-between",
-                          alignItems: "center",
-                          gap: 6,
-                          color: "#166534",
-                          background: "#f0fdf4",
-                          padding: "3px 7px",
-                          borderRadius: 6,
-                        }}
-                      >
-                        <span>+ {st.title}</span>
-                        <span
-                          style={{
-                            fontVariantNumeric: "tabular-nums",
-                            fontSize: "0.71rem",
-                            fontWeight: 700,
-                            padding: "1px 6px",
-                            borderRadius: 999,
-                            background: "#dcfce7",
-                            color: "#166534",
-                            flexShrink: 0,
-                          }}
-                        >
-                          {Math.round(st.score)}/100
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                ) : (
-                  <p style={{ fontSize: "0.75rem", color: "#64748b", margin: 0 }}>
-                    Üksikuid esiletõusvaid tugevusi ei leitud.
-                  </p>
-                )}
-              </div>
-            </div>
-
-            {/* Regret / Hazard Warnings */}
-            <div>
-              <div
-                style={{
-                  fontSize: "0.7rem",
-                  fontWeight: 700,
-                  textTransform: "uppercase",
-                  letterSpacing: "0.04em",
-                  color: "#64748b",
-                  marginBottom: 4,
-                }}
-              >
-                Hoiatused
-              </div>
-              {activeInspection.regretFlags.length > 0 ? (
-                <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
-                  {activeInspection.regretFlags.map((flag) => {
-                    const severe = flag.score < 25;
-                    return (
-                      <span
-                        key={flag.id}
-                        style={{
-                          fontSize: "0.72rem",
-                          padding: "3px 7px",
-                          borderRadius: 6,
-                          background: severe ? "#fee2e2" : "#fef3c7",
-                          color: severe ? "#991b1b" : "#92400e",
-                          border: severe
-                            ? "1px solid #fecaca"
-                            : "1px solid #fde68a",
-                          fontWeight: 500,
-                        }}
-                      >
-                        ⚠ {flag.warning} ({Math.round(flag.score)})
-                      </span>
-                    );
-                  })}
-                </div>
-              ) : (
-                <div
-                  style={{
-                    fontSize: "0.75rem",
-                    color: "#166534",
-                    background: "#f0fdf4",
-                    border: "1px solid #bbf7d0",
-                    borderRadius: 6,
-                    padding: "4px 8px",
-                  }}
-                >
-                  Suuri ohumärke ei leitud
-                </div>
-              )}
-            </div>
-
-            {/* Pin to Compare button */}
-            <button
-              type="button"
-              onClick={pinSelectedSpot}
-              disabled={isSelectedPinned || pinnedSpots.length >= MAX_PINNED}
-              style={{
-                padding: "7px 10px",
-                fontSize: "0.8rem",
-                fontWeight: 600,
-                borderRadius: 8,
-                border: "1px solid #15803d",
-                background:
-                  isSelectedPinned || pinnedSpots.length >= MAX_PINNED
-                    ? "#f1f5f9"
-                    : "#15803d",
-                color:
-                  isSelectedPinned || pinnedSpots.length >= MAX_PINNED
-                    ? "#64748b"
-                    : "#ffffff",
-                cursor:
-                  isSelectedPinned || pinnedSpots.length >= MAX_PINNED
-                    ? "default"
-                    : "pointer",
-              }}
-            >
-              {isSelectedPinned
-                ? "Kinnitatud võrdlusesse"
-                : pinnedSpots.length >= MAX_PINNED
-                  ? `Võrdlus täis (${MAX_PINNED}/${MAX_PINNED})`
-                  : `Kinnita võrdluseks (${pinnedSpots.length}/${MAX_PINNED})`}
-            </button>
-          </section>
+          <InspectorCard
+            inspection={activeInspection}
+            hasPinned={resolvedPinned.length > 0}
+            isPinned={isSelectedPinned}
+            pinnedCount={pinnedSpots.length}
+            onClose={closeInspector}
+            onPin={pinSelectedSpot}
+          />
         )}
 
         {/* Pinned Spots Side-by-Side Comparison Table */}

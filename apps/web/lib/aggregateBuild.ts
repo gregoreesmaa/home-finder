@@ -11,7 +11,6 @@
 import { buildScoredField } from "./distanceField";
 import {
   STANDARD_UNKNOWN,
-  conformsToGrid,
   standardFromScoredField,
   type StandardRaster,
 } from "./standardRaster";
@@ -75,16 +74,24 @@ export interface BuiltRaster {
   raster: StandardRaster;
 }
 
-function pointInRing(lon: number, lat: number, ring: [number, number][]): boolean {
+function pointInFlatRing(
+  lon: number,
+  lat: number,
+  rx: Float64Array,
+  ry: Float64Array,
+  len: number,
+): boolean {
   let inside = false;
-  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-    const xi = ring[i][0];
-    const yi = ring[i][1];
-    const xj = ring[j][0];
-    const yj = ring[j][1];
+  let xj = rx[len - 1];
+  let yj = ry[len - 1];
+  for (let i = 0; i < len; i++) {
+    const xi = rx[i];
+    const yi = ry[i];
     if (yi > lat !== yj > lat && lon < ((xj - xi) * (lat - yi)) / (yj - yi) + xi) {
       inside = !inside;
     }
+    xj = xi;
+    yj = yi;
   }
   return inside;
 }
@@ -127,6 +134,12 @@ export function rasterizePolygonAreas(
   const stepLat = rows > 1 ? spanLat / (rows - 1) : 0;
   const midLon = (bbox.minlon + bbox.maxlon) / 2;
   const midLat = (bbox.minlat + bbox.maxlat) / 2;
+  const isMin = combine === "min";
+
+  // Reusable flat ring coordinate buffers to avoid per-polygon allocations
+  // and nested [lon, lat] dereferencing in the ray-casting inner loop.
+  let rx = new Float64Array(64);
+  let ry = new Float64Array(64);
 
   for (let a = 0; a < areas.length; a++) {
     const area = areas[a];
@@ -134,18 +147,29 @@ export function rasterizePolygonAreas(
     const ring = area.ring;
     if (!ring || ring.length < 3) continue;
 
+    const rLen = ring.length;
+    if (rLen > rx.length) {
+      let cap = rx.length;
+      while (cap < rLen) cap *= 2;
+      rx = new Float64Array(cap);
+      ry = new Float64Array(cap);
+    }
+
     let rMinLon = Infinity;
     let rMinLat = Infinity;
     let rMaxLon = -Infinity;
     let rMaxLat = -Infinity;
     let validRing = true;
-    for (let i = 0; i < ring.length; i++) {
-      const lon = ring[i][0];
-      const lat = ring[i][1];
+    for (let i = 0; i < rLen; i++) {
+      const pt = ring[i];
+      const lon = pt[0];
+      const lat = pt[1];
       if (!Number.isFinite(lon) || !Number.isFinite(lat)) {
         validRing = false;
         break;
       }
+      rx[i] = lon;
+      ry[i] = lat;
       if (lon < rMinLon) rMinLon = lon;
       if (lon > rMaxLon) rMaxLon = lon;
       if (lat < rMinLat) rMinLat = lat;
@@ -184,17 +208,12 @@ export function rasterizePolygonAreas(
         const idx = rowOffset + ix;
         const cur = bytes[idx];
         if (cur !== STANDARD_UNKNOWN) {
-          if (combine === "min" ? cur <= score : cur >= score) continue;
+          if (isMin ? cur <= score : cur >= score) continue;
         }
         const lon = cols > 1 ? bbox.minlon + ix * stepLon : midLon;
         if (lon < rMinLon || lon > rMaxLon) continue;
-        if (pointInRing(lon, lat, ring)) {
-          bytes[idx] =
-            cur === STANDARD_UNKNOWN
-              ? score
-              : combine === "min"
-                ? Math.min(cur, score)
-                : Math.max(cur, score);
+        if (pointInFlatRing(lon, lat, rx, ry, rLen)) {
+          bytes[idx] = score;
         }
       }
     }
@@ -202,6 +221,8 @@ export function rasterizePolygonAreas(
 
   return { cols, rows, bbox: { ...bbox }, step_m: null, bytes };
 }
+
+const BBOX_MATCH_EPS = 1e-9;
 
 /**
  * Nearest-neighbor resample of a standard raster onto `grid`, preserving
@@ -212,18 +233,19 @@ export function resampleStandardRaster(
   src: StandardRaster,
   grid: { cols: number; rows: number; bbox: BBoxLike },
 ): StandardRaster {
-  if (conformsToGrid(src, grid)) {
-    return {
-      cols: src.cols,
-      rows: src.rows,
-      bbox: { ...src.bbox },
-      step_m: src.step_m,
-      bytes: src.bytes.slice(),
-    };
+  if (
+    src.cols === grid.cols &&
+    src.rows === grid.rows &&
+    Math.abs(src.bbox.minlon - grid.bbox.minlon) <= BBOX_MATCH_EPS &&
+    Math.abs(src.bbox.minlat - grid.bbox.minlat) <= BBOX_MATCH_EPS &&
+    Math.abs(src.bbox.maxlon - grid.bbox.maxlon) <= BBOX_MATCH_EPS &&
+    Math.abs(src.bbox.maxlat - grid.bbox.maxlat) <= BBOX_MATCH_EPS
+  ) {
+    return src;
   }
   const { cols, rows, bbox } = grid;
   const bytes = new Uint8Array(cols * rows).fill(STANDARD_UNKNOWN);
-  if (src.cols <= 0 || src.rows <= 0) {
+  if (src.cols <= 0 || src.rows <= 0 || cols <= 0 || rows <= 0) {
     return { cols, rows, bbox: { ...bbox }, step_m: null, bytes };
   }
   const srcSpanLon = src.bbox.maxlon - src.bbox.minlon;
@@ -232,31 +254,54 @@ export function resampleStandardRaster(
   const dstSpanLat = bbox.maxlat - bbox.minlat;
   const eps = 1e-12;
 
+  // Precompute column index map once before the row loop (-1 = outside src lon bbox).
+  const srcX = new Int32Array(cols);
+  const srcColsM1 = src.cols - 1;
+  const dstColsM1 = cols - 1;
+  const minSrcLon = src.bbox.minlon - eps;
+  const maxSrcLon = src.bbox.maxlon + eps;
+  const midDstLon = (bbox.minlon + bbox.maxlon) / 2;
+  const hasSrcLonSpan = src.cols > 1 && srcSpanLon > 0;
+  let validIxStart = cols;
+  let validIxEnd = -1;
+  for (let ix = 0; ix < cols; ix++) {
+    const lon = cols > 1 ? bbox.minlon + (ix / dstColsM1) * dstSpanLon : midDstLon;
+    if (lon < minSrcLon || lon > maxSrcLon) {
+      srcX[ix] = -1;
+      continue;
+    }
+    const gx = hasSrcLonSpan ? ((lon - src.bbox.minlon) / srcSpanLon) * srcColsM1 : 0;
+    const sx = Math.round(gx);
+    srcX[ix] = sx < 0 ? 0 : sx > srcColsM1 ? srcColsM1 : sx;
+    if (ix < validIxStart) validIxStart = ix;
+    if (ix > validIxEnd) validIxEnd = ix;
+  }
+  if (validIxStart > validIxEnd) {
+    return { cols, rows, bbox: { ...bbox }, step_m: null, bytes };
+  }
+
+  const srcBytes = src.bytes;
+  const srcCols = src.cols;
+  const srcRowsM1 = src.rows - 1;
+  const dstRowsM1 = rows - 1;
+  const minSrcLat = src.bbox.minlat - eps;
+  const maxSrcLat = src.bbox.maxlat + eps;
+  const midDstLat = (bbox.minlat + bbox.maxlat) / 2;
+  const hasSrcLatSpan = src.rows > 1 && srcSpanLat > 0;
+
   for (let iy = 0; iy < rows; iy++) {
-    const lat =
-      rows > 1
-        ? bbox.minlat + (iy / (rows - 1)) * dstSpanLat
-        : (bbox.minlat + bbox.maxlat) / 2;
-    if (lat < src.bbox.minlat - eps || lat > src.bbox.maxlat + eps) continue;
-    const gy =
-      src.rows > 1 && srcSpanLat > 0
-        ? ((lat - src.bbox.minlat) / srcSpanLat) * (src.rows - 1)
-        : 0;
-    const sy = Math.max(0, Math.min(src.rows - 1, Math.round(gy)));
-    const srcRowOffset = sy * src.cols;
+    const lat = rows > 1 ? bbox.minlat + (iy / dstRowsM1) * dstSpanLat : midDstLat;
+    if (lat < minSrcLat || lat > maxSrcLat) continue;
+    const gy = hasSrcLatSpan ? ((lat - src.bbox.minlat) / srcSpanLat) * srcRowsM1 : 0;
+    const syRaw = Math.round(gy);
+    const sy = syRaw < 0 ? 0 : syRaw > srcRowsM1 ? srcRowsM1 : syRaw;
+    const srcRowOffset = sy * srcCols;
     const dstRowOffset = iy * cols;
-    for (let ix = 0; ix < cols; ix++) {
-      const lon =
-        cols > 1
-          ? bbox.minlon + (ix / (cols - 1)) * dstSpanLon
-          : (bbox.minlon + bbox.maxlon) / 2;
-      if (lon < src.bbox.minlon - eps || lon > src.bbox.maxlon + eps) continue;
-      const gx =
-        src.cols > 1 && srcSpanLon > 0
-          ? ((lon - src.bbox.minlon) / srcSpanLon) * (src.cols - 1)
-          : 0;
-      const sx = Math.max(0, Math.min(src.cols - 1, Math.round(gx)));
-      bytes[dstRowOffset + ix] = src.bytes[srcRowOffset + sx];
+    for (let ix = validIxStart; ix <= validIxEnd; ix++) {
+      const sx = srcX[ix];
+      if (sx >= 0) {
+        bytes[dstRowOffset + ix] = srcBytes[srcRowOffset + sx];
+      }
     }
   }
   return { cols, rows, bbox: { ...bbox }, step_m: null, bytes };

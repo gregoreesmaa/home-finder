@@ -147,6 +147,29 @@ def test_dedupe_merges_ring_twins():
     assert out[0][:2] == (24.75, 59.43)
 
 
+def test_read_site_points_collapses_large_ring_mp_dual(tmp_path):
+    # A large (~200 m) closed way exported by osmium as both LineString
+    # and MultiPolygon must yield the exact same bbox center so dedupe
+    # merges them to ONE site instead of double-counting.
+    ring = [[24.750, 59.430], [24.754, 59.430], [24.754, 59.432],
+            [24.750, 59.432], [24.750, 59.430]]
+    p = str(tmp_path / "dual.geojson")
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(json.dumps({"type": "Feature", "id": "w1",
+                            "properties": {"landuse": "construction"},
+                            "geometry": {"type": "LineString",
+                                         "coordinates": ring}}) + "\n")
+        f.write(json.dumps({"type": "Feature", "id": "a1",
+                            "properties": {"landuse": "construction"},
+                            "geometry": {"type": "MultiPolygon",
+                                         "coordinates": [[ring]]}}) + "\n")
+    raw, stats = B.read_site_points(p, B.keep_buildout)
+    assert stats["kept"] == 2
+    assert raw[0][:2] == raw[1][:2]
+    assert raw[0][:2] == pytest.approx((24.752, 59.431))
+    assert len(B.dedupe_points(raw)) == 1
+
+
 def test_wire_contract_shape():
     g = tiny_grid()
     half, sigma = B.contract_of("gardens")

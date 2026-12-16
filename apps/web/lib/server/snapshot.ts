@@ -300,6 +300,9 @@ import type { OhuseirePoint } from "../layers_p4_ohuseire";
 // degrade to null; the sidecar is honestly empty when unharvested).
 import { POI_RASTER_FILE } from "../layers_p4_poi";
 import type { PoiPoint } from "../layers_p4_poi";
+// GENV-HOOK (#124): environmental-exposure proxy raster filenames live
+// in layers_genv.ts (county-only masters, GENV_NO_METRO).
+import { GENV_RASTER_FILE } from "../layers_genv";
 
 /** Permanent as-of date of the local snapshot (all layers frozen together). */
 export const SNAPSHOT_AS_OF = "2026-09-12";
@@ -1820,6 +1823,9 @@ const RASTER_FILE: Record<LayerId, string> = {
   // built — DELAY_NO_RASTER; the polygons ARE the field; absent file
   // degrades to null, honestly).
   ...DELAY_RASTER_FILE,
+  // GENV-HOOK (#124): environmental-exposure proxy rasters
+  // (scripts/build/batch_genv_exposure.py).
+  ...GENV_RASTER_FILE,
 };
 
 /**
@@ -2051,6 +2057,17 @@ const G07C_EUCLIDEAN_MASTER: ReadonlySet<string> = new Set(["vectorhabitat"]);
 // scripts/build/batch_g07d_envhealth.py; scorer dims_group07d.py
 // haversine).
 const G07D_EUCLIDEAN_MASTER: ReadonlySet<string> = new Set(["agrifield", "wildcorr"]);
+// GENV-HOOK (#124): Euclidean-built GENV environmental-exposure masters
+// ride "euclidean" — vibration/lowspec/flightcorr (full-grid 8-connectivity
+// Dijkstra) and darksky/coolisland (Euclidean density kernels, see
+// scripts/build/batch_genv_exposure.py).
+const GENV_EUCLIDEAN_MASTER: ReadonlySet<string> = new Set([
+  "vibration",
+  "lowspec",
+  "flightcorr",
+  "darksky",
+  "coolisland",
+]);
 
 /**
  * 808-HOOK (#808): distance label a contract-passing master earns.
@@ -2090,7 +2107,8 @@ export function rasterDistanceLabel(layer: LayerId): TransitDistance {
     G07_EUCLIDEAN_MASTER.has(layer) ||
     G07B_EUCLIDEAN_MASTER.has(layer) ||
     G07C_EUCLIDEAN_MASTER.has(layer) ||
-    G07D_EUCLIDEAN_MASTER.has(layer)
+    G07D_EUCLIDEAN_MASTER.has(layer) ||
+    GENV_EUCLIDEAN_MASTER.has(layer)
   ) {
     return "euclidean";
   }
@@ -2485,6 +2503,14 @@ const METRO_PREFIX: Record<LayerId, string> = {
   "delay-evening": "delay-evening-metro",
   "delay-offpeak": "delay-offpeak-metro",
   "delay-worst": "delay-worst-metro",
+  // GENV-HOOK (#124): no metro masters by documented decision
+  // (see layers_genv.ts GENV_NO_METRO) — the names resolve to absent
+  // files so windows fall back to county cleanly.
+  vibration: "vibration-metro",
+  lowspec: "lowspec-metro",
+  flightcorr: "flightcorr-metro",
+  darksky: "darksky-metro",
+  coolisland: "coolisland-metro",
 };
 
 /** Decoded county payloads (small); metro .u8 stays on disk per request. */

@@ -148,3 +148,28 @@ def test_ts_cal_matches_py_cal():
     assert flat["industprox"]["sigma"] == py["industprox"]["sigma"]
     assert flat["odorsrc"]["halfM"] == py["odorsrc"]["half_m"]
     assert flat["odorsrc"]["sigma"] == py["odorsrc"]["sigma"]
+
+
+def test_derived_industrial_preferred_and_interior_filled(tmp_path):
+    snap = _snap_dir(tmp_path)
+    # Add derived-industrial.geojson with 2 industrial areas (supersedes amenity fallback).
+    (tmp_path / "osm" / "derived-industrial.geojson").write_text(json.dumps({
+        "type": "FeatureCollection", "features": [
+            {"type": "Feature", "properties": {"landuse": "industrial"},
+             "geometry": {"type": "MultiPolygon", "coordinates": [[[
+                 [24.741, 59.431], [24.750, 59.431], [24.750, 59.436],
+                 [24.741, 59.436], [24.741, 59.431]]]]}},
+            {"type": "Feature", "properties": {"landuse": "industrial"},
+             "geometry": {"type": "Point", "coordinates": [24.80, 59.44]}},
+        ]}), encoding="utf-8")
+    rings, pts, stats = G.read_industrial_geoms(snap)
+    assert stats == {"areas": 2}
+    assert len(rings) == 1
+    assert len(pts) > 0
+    # Interior of the industrial polygon must score 0.
+    g = tiny_grid(n=9, step=75.0)
+    cells = G.cells_of_geoms(g, rings, pts)
+    center = g.cell_of(24.7455, 59.4335)
+    assert center in cells
+    d = G.dijkstra_km(g, cells)
+    assert G.score_distance(d, G.G07_CAL["industprox"]["half_m"])[center] == 0

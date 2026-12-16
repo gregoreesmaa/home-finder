@@ -109,6 +109,9 @@ import os
 import sys
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from batch_genv_noise_src import lowspec_extra_points  # noqa: E402
+
 # ---------------------------------------------------------------------------
 # Constants (mirrors walk_raster / batch_b4_common scales).
 # ---------------------------------------------------------------------------
@@ -118,6 +121,14 @@ LON_KM = 57.29
 LAT_KM = 110.57
 STEP_M = 75.0
 REP_M = 300.0  # source aggregation cell (density stamp error <= ~150 m)
+OVERLAY_CAP = 8000  # thinned overlay sample (raster holds the field)
+
+LOWSPEC_EXTRA_FILES = (
+    "derived-wind.geojson",
+    "derived-quarry.geojson",
+    "derived-motorsport.geojson",
+    "derived-range.geojson",
+)
 KERNEL_CUTOFF_SIGMAS = 4.0
 DEDUPE_M = 20.0  # node+area twin guard (mirrors scorer _count_cells_within_m)
 
@@ -616,6 +627,54 @@ def write_outputs(outdir, layer, grid, values, fmt):
         print("wrote %s.json" % name, flush=True)
 
 
+def read_lowspec_extra_points(snap):
+    """Optional extra lowspec sources (wind/quarry/motorsport/range).
+
+    Returns ([(lon, lat)], stats). When the four optional exports are not
+    all present in <snap>/osm, returns ([], {}).
+    """
+    if not all(os.path.exists(os.path.join(snap, "osm", fn))
+               for fn in LOWSPEC_EXTRA_FILES):
+        return [], {}
+    by_cls, stats = lowspec_extra_points(snap)
+    pts = [pt for group in by_cls.values() for pt in group]
+    return pts, stats
+
+
+def write_points(outdir, layer, points):
+    """Thinned overlay/fallback points (loadSnapshotPoints reads these)."""
+    pts = dedupe_cells(points)
+    if len(pts) > OVERLAY_CAP:
+        stride = len(pts) / OVERLAY_CAP
+        pts = [pts[int(i * stride)] for i in range(OVERLAY_CAP)]
+    doc = [{"lon": round(lon, 6), "lat": round(lat, 6)} for lon, lat in pts]
+    with open(os.path.join(outdir, "derived-%s.json" % layer), "w",
+              encoding="utf-8") as f:
+        json.dump(doc, f)
+    print("wrote derived-%s.json (%d pts)" % (layer, len(doc)), flush=True)
+    return doc
+
+
+def build_lowspec(snap, grid):
+    """Build lowspec (p408) master bytes + source points directly."""
+    t0 = time.time()
+    rail_pts, rail_stats = read_rail_points(snap)
+    print("rail=%s" % (rail_stats,), flush=True)
+    heavy_pts, heavy_stats = read_heavy_points(snap)
+    print("heavy=%s" % (heavy_stats,), flush=True)
+    ind_pts, ind_stats = read_industrial_points(snap)
+    print("industrial=%s" % (ind_stats,), flush=True)
+    extra_pts, extra_stats = read_lowspec_extra_points(snap)
+    print("lowspec_extra=%s total=%d" % (extra_stats, len(extra_pts)),
+          flush=True)
+    all_pts = heavy_pts + rail_pts + ind_pts + extra_pts
+    print("dijkstra: heavy+rail+industrial+extra (lowspec)...", flush=True)
+    d_low = dijkstra_km(grid, cells_of_points(grid, all_pts))
+    vals = score_distance(d_low, GENV_CAL["lowspec"]["half_m"])
+    print("lowspec ready (%.1fs)" % (time.time() - t0), flush=True)
+    return vals, all_pts
+
+
 def build_all(snap, grid, cache_path):
     """Shared fields once -> per-layer byte masters. Returns {layer: bytes}."""
     t0 = time.time()
@@ -647,6 +706,10 @@ def build_all(snap, grid, cache_path):
         print("lit...", flush=True)
         lit_pts, lit_stats = read_lit_points(snap)
         print("lit=%s" % (lit_stats,), flush=True)
+        print("lowspec extra...", flush=True)
+        extra_pts, extra_stats = read_lowspec_extra_points(snap)
+        print("lowspec_extra=%s total=%d" % (extra_stats, len(extra_pts)),
+              flush=True)
 
         cal = GENV_CAL
         print("stamp: impervious density...", flush=True)
@@ -656,9 +719,10 @@ def build_all(snap, grid, cache_path):
         s_lit = stamp_density(grid, to_reps(lit_pts), cal["darksky"]["sigma"])
         print("dijkstra: rail+heavy (vibration)...", flush=True)
         d_vib = dijkstra_km(grid, cells_of_points(grid, rail_pts + heavy_pts))
-        print("dijkstra: heavy+rail+industrial (lowspec)...", flush=True)
+        print("dijkstra: heavy+rail+industrial+extra (lowspec)...", flush=True)
         d_low = dijkstra_km(
-            grid, cells_of_points(grid, heavy_pts + rail_pts + ind_pts))
+            grid,
+            cells_of_points(grid, heavy_pts + rail_pts + ind_pts + extra_pts))
         print("dijkstra: runway tiers...", flush=True)
         d_major = dijkstra_km(grid, cells_of_points(grid, major_pts))
         d_minor = dijkstra_km(grid, cells_of_points(grid, minor_pts))
@@ -696,7 +760,7 @@ def probe_scores(masters, grid):
         if k is None:
             print("  %-9s outside grid" % name, flush=True)
             continue
-        print("  %-9s %s" % (name, {l: masters[l][k] for l in LAYER_IDS}),
+        print("  %-9s %s" % (name, {l: masters[l][k] for l in LAYER_IDS if l in masters}),
               flush=True)
 
 
@@ -709,6 +773,8 @@ def main():
     ap.add_argument("--step-m", type=float, default=STEP_M)
     ap.add_argument("--bbox", nargs=4, type=float, default=COUNTY_BBOX)
     ap.add_argument("--stamp-cache", default=None)
+    ap.add_argument("--write-points", action="store_true",
+                    help="also write derived-<layer>.json overlay points (lowspec)")
     ap.add_argument("--probe", action="store_true",
                     help="print sample-point scores after building")
     args = ap.parse_args()
@@ -716,8 +782,14 @@ def main():
     grid = Grid(args.bbox, args.step_m)
     print("grid: %d x %d @ %.2f m" % (grid.cols, grid.rows, grid.step), flush=True)
     layers = list(LAYER_IDS) if args.layer == "all" else [args.layer]
-    cache = args.stamp_cache or os.path.join(args.outdir, "genv-fields.pkl")
-    masters = build_all(args.snap, grid, cache if args.layer == "all" else None)
+    if args.layer == "lowspec":
+        vals, pts = build_lowspec(args.snap, grid)
+        masters = {"lowspec": vals}
+        if args.write_points:
+            write_points(args.outdir, "lowspec", pts)
+    else:
+        cache = args.stamp_cache or os.path.join(args.outdir, "genv-fields.pkl")
+        masters = build_all(args.snap, grid, cache if args.layer == "all" else None)
     for layer in layers:
         write_outputs(args.outdir, layer, grid, masters[layer], args.format)
         vals = masters[layer]

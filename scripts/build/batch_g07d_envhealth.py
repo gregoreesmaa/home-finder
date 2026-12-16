@@ -113,6 +113,7 @@ LON_KM = 57.29
 LAT_KM = 110.57
 STEP_M = 75.0
 DEDUPE_M = 20.0  # node+area twin guard (mirrors scorer _count_cells_within_m)
+MIN_AREA_M2 = 10_000.0  # 1 ha floor for wildcorr so tiny urban groves don't trigger penalties
 
 # Calibration locked 2026-09-12 (see module docstring probes).
 # NOTE: apps/web/lib/layers_group07d.ts G07D_CAL mirrors these numbers
@@ -207,19 +208,86 @@ def _is_closed(coords):
     return len(coords) > 1 and coords[0] == coords[-1]
 
 
-def _read_derived_areas(snap, fname, keep, stats):
+def ring_area_m2(ring):
+    """Equirectangular shoelace area (m2) of a lon/lat ring."""
+    s = 0.0
+    n = len(ring)
+    for i in range(n):
+        x1, y1 = ring[i]
+        x2, y2 = ring[(i + 1) % n]
+        s += x1 * y2 - x2 * y1
+    return abs(s) / 2 * (LON_KM * 1000) * (LAT_KM * 1000)
+
+
+def ring_scan_cells(grid, ring):
+    """Cell ids whose centre falls strictly inside the ring (even-odd).
+
+    Scanline over the ring's row span: row/ring crossings sorted, cells
+    filled between pairs. Holes are not cut (conservative, documented).
+    """
+    lons = [p[0] for p in ring]
+    lats = [p[1] for p in ring]
+    minlon, minlat, _, _ = grid.bbox
+    ix0 = max(0, int((min(lons) - minlon) * LON_KM * 1000 / grid.step))
+    ix1 = min(grid.cols - 1, int((max(lons) - minlon) * LON_KM * 1000 / grid.step))
+    iy0 = max(0, int((min(lats) - minlat) * LAT_KM * 1000 / grid.step))
+    iy1 = min(grid.rows - 1, int((max(lats) - minlat) * LAT_KM * 1000 / grid.step))
+    cells = set()
+    n = len(ring)
+    for iy in range(iy0, iy1 + 1):
+        lat = minlat + (iy + 0.5) * grid.step / 1000 / LAT_KM
+        xs = []
+        for i in range(n):
+            x1, y1 = ring[i]
+            x2, y2 = ring[(i + 1) % n]
+            if (y1 > lat) != (y2 > lat):
+                xs.append(x1 + (lat - y1) / (y2 - y1) * (x2 - x1))
+        xs.sort()
+        for j in range(0, len(xs) - 1, 2):
+            xa, xb = xs[j], xs[j + 1]
+            # Cell centre strictly inside: first centre with clon > xa.
+            ka = max(ix0, int(math.floor((xa - minlon) * LON_KM * 1000
+                                         / grid.step - 0.5)) + 1)
+            kb = min(ix1, int(math.ceil((xb - minlon) * LON_KM * 1000
+                                        / grid.step - 0.5)) - 1)
+            for ix in range(ka, kb + 1):
+                cells.add(iy * grid.cols + ix)
+    return cells
+
+
+def cells_of_geoms(grid, rings, points, step_km=0.05):
+    """Source cells: polygon interiors (scanline) + densified edges + points."""
+    cells = set()
+    for ring in rings:
+        if len(ring) >= 4:
+            cells.update(ring_scan_cells(grid, ring))
+        closed = ring if _is_closed(ring) else list(ring) + [ring[0]]
+        for lon, lat in _densify_line(closed, step_km=step_km):
+            k = grid.cell_of(lon, lat)
+            if k is not None:
+                cells.add(k)
+    for lon, lat in points:
+        k = grid.cell_of(lon, lat)
+        if k is not None:
+            cells.add(k)
+    return cells
+
+
+def _read_derived_areas_geoms(snap, fname, keep, stats, min_area_m2=0.0):
     """Shared derived-*.geojson reader (FeatureCollection from osmium).
 
-    Keeps tagged MultiPolygons (ring-sampled), genuinely OPEN tagged
+    Keeps tagged Polygons/MultiPolygons (outer rings for scanline interior
+    fill + <=50 m densified edge stamping), genuinely OPEN tagged
     LineStrings (densified) and tagged Points; drops closed-way
     LineString twins (same area re-emitted) and untagged member objects
-    pulled in for relation completeness. `keep(props)` returns the
-    stats key for a wanted feature, else None. Returns ([(lon, lat)],
-    stats).
+    pulled in for relation completeness. When min_area_m2 > 0, polygon
+    rings smaller than min_area_m2 are skipped (counted in dropped_small).
+    Returns ([[(lon, lat)]], [(lon, lat)], stats).
     """
     with open(_need(snap, "osm", fname), encoding="utf-8") as f:
         d = json.load(f)
     feats = d["features"] if isinstance(d, dict) else d
+    rings = []
     pts = []
     for feat in feats:
         if not isinstance(feat, dict):
@@ -239,14 +307,23 @@ def _read_derived_areas(snap, fname, keep, stats):
         if gtype == "Point":
             pts.append((coords[0], coords[1]))
             stats[key] += 1
-        elif gtype == "MultiPolygon":
-            for poly in coords:
-                if not poly:
+        elif gtype in ("Polygon", "MultiPolygon"):
+            outer_rings = [coords[0]] if gtype == "Polygon" \
+                else [poly[0] for poly in coords if poly and poly[0]]
+            kept_any = False
+            for ring in outer_rings:
+                co = [(c[0], c[1]) for c in ring]
+                if len(co) < 4:
                     continue
-                ring = poly[0]
-                pts.extend((c[0], c[1])
-                           for c in ring[:: max(1, len(ring) // 50)])
-            stats[key] += 1
+                if min_area_m2 > 0.0 and ring_area_m2(co) < min_area_m2:
+                    continue
+                rings.append(co)
+                pts.extend(co[:: max(1, len(co) // 50)])
+                kept_any = True
+            if kept_any:
+                stats[key] += 1
+            elif min_area_m2 > 0.0:
+                stats["dropped_small"] = stats.get("dropped_small", 0) + 1
         elif gtype == "LineString":
             co = [(c[0], c[1]) for c in coords]
             if _is_closed(co):
@@ -256,18 +333,18 @@ def _read_derived_areas(snap, fname, keep, stats):
             stats[key] += 1
         else:
             stats["untagged_dropped"] += 1
+    return rings, pts, stats
+
+
+def _read_derived_areas(snap, fname, keep, stats, min_area_m2=0.0):
+    """Backwards-compatible wrapper returning ([(lon, lat)], stats)."""
+    _rings, pts, stats = _read_derived_areas_geoms(
+        snap, fname, keep, stats, min_area_m2=min_area_m2)
     return pts, stats
 
 
-def read_agrifull_points(snap):
-    """Active-agriculture ring points (derived-agrifull.geojson).
-
-    Keeps landuse=farmland + farmyard + meadow + orchard +
-    greenhouse_horticulture (verified 2026-09-12: 1545 + 284 + 1549 +
-    9 + 42 areas); forest/residential/cemetery member objects are
-    dropped by the keeper, closed-way twins by the shared reader.
-    Returns ([(lon, lat)], stats).
-    """
+def read_agrifull_geoms(snap):
+    """Active-agriculture outer rings + points (derived-agrifull.geojson)."""
     stats = {"farmland": 0, "farmyard": 0, "meadow": 0, "orchard": 0,
              "greenhouse": 0, "twins_dropped": 0, "untagged_dropped": 0}
 
@@ -285,22 +362,24 @@ def read_agrifull_points(snap):
             return "greenhouse"
         return None
 
-    return _read_derived_areas(snap, "derived-agrifull.geojson", keep, stats)
+    return _read_derived_areas_geoms(snap, "derived-agrifull.geojson", keep, stats)
 
 
-def read_habitat_points(snap):
-    """Wildlife-habitat ring points (derived-habitat.geojson).
+def read_agrifull_points(snap):
+    """Active-agriculture ring points (backwards-compatible wrapper)."""
+    _rings, pts, stats = read_agrifull_geoms(snap)
+    return pts, stats
 
-    Keeps natural=wood + natural=wetland + leisure/boundary
-    nature_reserve (verified 2026-09-12: 3642 + 606 + 26 areas);
-    coastline/water/grassland/scrub member objects are dropped by the
-    keeper, closed-way twins by the shared reader. The single mapped
-    lone-tree wood Point is kept (negligible, documented — no
-    size allowlist, which would fake precision about which groves
-    carry game). Returns ([(lon, lat)], stats).
+
+def read_habitat_geoms(snap):
+    """Wildlife-habitat outer rings + points (derived-habitat.geojson).
+
+    Keeps natural=wood + natural=wetland + leisure/boundary nature_reserve
+    with polygon area >= MIN_AREA_M2 (1 ha) so tiny urban groves in
+    Vanalinn/Lasnamae do not trigger false wildlife-corridor penalties.
     """
     stats = {"wood": 0, "wetland": 0, "reserve": 0,
-             "twins_dropped": 0, "untagged_dropped": 0}
+             "twins_dropped": 0, "untagged_dropped": 0, "dropped_small": 0}
 
     def keep(props):
         if props.get("natural") == "wood":
@@ -313,7 +392,14 @@ def read_habitat_points(snap):
             return "reserve"
         return None
 
-    return _read_derived_areas(snap, "derived-habitat.geojson", keep, stats)
+    return _read_derived_areas_geoms(
+        snap, "derived-habitat.geojson", keep, stats, min_area_m2=MIN_AREA_M2)
+
+
+def read_habitat_points(snap):
+    """Wildlife-habitat ring points (backwards-compatible wrapper)."""
+    _rings, pts, stats = read_habitat_geoms(snap)
+    return pts, stats
 
 
 def dedupe_cells(points, cell_m=DEDUPE_M):
@@ -444,19 +530,21 @@ def write_points(outdir, layer, points):
 
 
 def build_all(snap, grid):
-    """Source points -> per-layer byte masters. Returns ({layer: bytes}, pts)."""
+    """Source geoms -> per-layer byte masters. Returns ({layer: bytes}, pts)."""
     t0 = time.time()
     print("agrifield: reading derived-agrifull.geojson...", flush=True)
-    agri_pts, agri_stats = read_agrifull_points(snap)
-    print("agrifield=%s raw_pts=%d" % (agri_stats, len(agri_pts)), flush=True)
+    agri_rings, agri_pts, agri_stats = read_agrifull_geoms(snap)
+    print("agrifield=%s rings=%d raw_pts=%d" % (
+        agri_stats, len(agri_rings), len(agri_pts)), flush=True)
     print("wildcorr: reading derived-habitat.geojson...", flush=True)
-    hab_pts, hab_stats = read_habitat_points(snap)
-    print("wildcorr=%s raw_pts=%d" % (hab_stats, len(hab_pts)), flush=True)
+    hab_rings, hab_pts, hab_stats = read_habitat_geoms(snap)
+    print("wildcorr=%s rings=%d raw_pts=%d" % (
+        hab_stats, len(hab_rings), len(hab_pts)), flush=True)
 
     print("dijkstra: agrifield...", flush=True)
-    d_agri = dijkstra_km(grid, cells_of_points(grid, agri_pts))
+    d_agri = dijkstra_km(grid, cells_of_geoms(grid, agri_rings, agri_pts))
     print("dijkstra: wildcorr...", flush=True)
-    d_hab = dijkstra_km(grid, cells_of_points(grid, hab_pts))
+    d_hab = dijkstra_km(grid, cells_of_geoms(grid, hab_rings, hab_pts))
     print("fields ready (%.1fs)" % (time.time() - t0), flush=True)
 
     out = {}

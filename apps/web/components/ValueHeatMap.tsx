@@ -74,6 +74,7 @@ export interface HeatPoint {
 }
 
 const ESTONIA_CENTER: [number, number] = [25.0, 58.75];
+const LEGEND_GRADIENT = lutCssGradient();
 
 /**
  * One overlay slot, painted above the raster: flood polygons win when
@@ -558,6 +559,28 @@ export function ValueHeatMap({
       const layer = new ValueHeatLayer("value-heat");
       layerRef.current = layer;
 
+      let lastUploadedDoc: WalkRasterDoc | null = null;
+      let fieldEmpty = true;
+      let lastScoredKey: {
+        points: HeatPoint[];
+        radiusKm: number;
+        bonus: BonusSpec;
+        zones: Zone[] | null | undefined;
+        minlon: number;
+        minlat: number;
+        maxlon: number;
+        maxlat: number;
+      } | null = null;
+
+      const clearField = () => {
+        gridRef.current = null;
+        lastScoredKey = null;
+        if (!fieldEmpty) {
+          layer.setField(null, 0, 0, [0, 0, 0, 0]);
+          fieldEmpty = true;
+        }
+      };
+
       const refresh = () => {
         if (cancelled) return;
         const b = mapObj.getBounds();
@@ -570,35 +593,52 @@ export function ValueHeatMap({
           maxlon: b.getEast() + padLon,
           maxlat: b.getNorth() + padLat,
         } as const;
-        const { points: pts, radiusKm: rKm, bonus: spec, raster: doc } = dataRef.current;
+        const { points: pts, radiusKm: rKm, bonus: spec, raster: doc, zones: zProp } = dataRef.current;
         // Walk-raster path: one county texture for every view (pan/zoom are
-        // free on the GPU); decoded once per doc identity.
+        // free on the GPU); decoded and uploaded once per doc identity.
         if (doc) {
+          if (lastUploadedDoc === doc) return;
           let cached = decodedRef.current;
           if (!cached || cached.doc !== doc) {
             cached = { doc, raster: decodeRaster(doc) };
             decodedRef.current = cached;
           }
           rasterRef.current = cached.raster;
-          gridRef.current = null;
+          lastUploadedDoc = doc;
           if (!cached.raster) {
-            layer.setField(null, 0, 0, [0, 0, 0, 0]);
+            clearField();
             return;
           }
-          const b = cached.raster.bbox;
+          gridRef.current = null;
+          lastScoredKey = null;
+          const rb = cached.raster.bbox;
           layer.setField(rasterToRgba(cached.raster), cached.raster.cols, cached.raster.rows, [
-            b.minlon,
-            b.minlat,
-            b.maxlon,
-            b.maxlat,
+            rb.minlon,
+            rb.minlat,
+            rb.maxlon,
+            rb.maxlat,
           ]);
+          fieldEmpty = false;
           return;
         }
         rasterRef.current = null;
+        lastUploadedDoc = null;
+        if (
+          lastScoredKey &&
+          lastScoredKey.points === pts &&
+          lastScoredKey.radiusKm === rKm &&
+          lastScoredKey.bonus === spec &&
+          lastScoredKey.zones === zProp &&
+          lastScoredKey.minlon === box.minlon &&
+          lastScoredKey.minlat === box.minlat &&
+          lastScoredKey.maxlon === box.maxlon &&
+          lastScoredKey.maxlat === box.maxlat
+        ) {
+          return;
+        }
         const valid = pts.filter((c) => Number.isFinite(c.lon) && Number.isFinite(c.lat));
         if (valid.length === 0) {
-          gridRef.current = null;
-          layer.setField(null, 0, 0, [0, 0, 0, 0]);
+          clearField();
           return;
         }
         // FIXIT-HOOK (#623): pins layers render markers ONLY (the
@@ -607,16 +647,14 @@ export function ValueHeatMap({
         // keeps the map clean: an all-NaN grid would otherwise paint
         // the viewport score-0 red. Markers still ride paintOverlay.
         if (spec.kind === "pins") {
-          gridRef.current = null;
-          layer.setField(null, 0, 0, [0, 0, 0, 0]);
+          clearField();
           return;
         }
         // 807-HOOK (#807): membership zones paint the band grid (empty = honestly unpainted, like zero points).
         if (spec.kind === "zones") {
-          const z = dataRef.current.zones ?? [];
+          const z = zProp ?? [];
           if (z.length === 0) {
-            gridRef.current = null;
-            layer.setField(null, 0, 0, [0, 0, 0, 0]);
+            clearField();
             return;
           }
           const res = fieldResolution(box, rKm);
@@ -628,6 +666,17 @@ export function ValueHeatMap({
             box.maxlon,
             box.maxlat,
           ]);
+          fieldEmpty = false;
+          lastScoredKey = {
+            points: pts,
+            radiusKm: rKm,
+            bonus: spec,
+            zones: zProp,
+            minlon: box.minlon,
+            minlat: box.minlat,
+            maxlon: box.maxlon,
+            maxlat: box.maxlat,
+          };
           return;
         }
         const res = fieldResolution(box, rKm);
@@ -639,6 +688,17 @@ export function ValueHeatMap({
           box.maxlon,
           box.maxlat,
         ]);
+        fieldEmpty = false;
+        lastScoredKey = {
+          points: pts,
+          radiusKm: rKm,
+          bonus: spec,
+          zones: zProp,
+          minlon: box.minlon,
+          minlat: box.minlat,
+          maxlon: box.maxlon,
+          maxlat: box.maxlat,
+        };
       };
       refreshRef.current = refresh;
 
@@ -693,28 +753,55 @@ export function ValueHeatMap({
       mapObj.on("moveend", schedule);
       mapObj.on("zoomend", schedule);
 
-      mapObj.getCanvas().addEventListener("mousemove", (e: MouseEvent) => {
-        const tip = tipRef.current;
-        if (!tip) return;
-        const rect = mapObj.getCanvas().getBoundingClientRect();
-        const ll = mapObj.unproject([e.clientX - rect.left, e.clientY - rect.top]);
-        const hit = rasterRef.current
-          ? sampleRaster(rasterRef.current, ll.lng, ll.lat)
-          : gridRef.current && sampleScored(gridRef.current, ll.lng, ll.lat);
-        if (!hit) {
-          tip.style.display = "none";
-          return;
+      let hoverRaf: number | null = null;
+      let hoverClientX = 0;
+      let hoverClientY = 0;
+      const canvas = mapObj.getCanvas();
+      const onMouseMove = (e: MouseEvent) => {
+        hoverClientX = e.clientX;
+        hoverClientY = e.clientY;
+        if (hoverRaf !== null) return;
+        hoverRaf = requestAnimationFrame(() => {
+          hoverRaf = null;
+          if (cancelled) return;
+          const tip = tipRef.current;
+          if (!tip) return;
+          const rect = canvas.getBoundingClientRect();
+          const ll = mapObj.unproject([hoverClientX - rect.left, hoverClientY - rect.top]);
+          const hit = rasterRef.current
+            ? sampleRaster(rasterRef.current, ll.lng, ll.lat)
+            : gridRef.current && sampleScored(gridRef.current, ll.lng, ll.lat);
+          if (!hit) {
+            tip.style.display = "none";
+            return;
+          }
+          tip.style.display = "block";
+          tip.style.left = `${hoverClientX - rect.left + 12}px`;
+          tip.style.top = `${hoverClientY - rect.top + 12}px`;
+          tip.textContent = `Headus ${Math.round(hit.value)}/100`;
+        });
+      };
+      const onMouseLeave = () => {
+        if (hoverRaf !== null) {
+          cancelAnimationFrame(hoverRaf);
+          hoverRaf = null;
         }
-        tip.style.display = "block";
-        tip.style.left = `${e.clientX - rect.left + 12}px`;
-        tip.style.top = `${e.clientY - rect.top + 12}px`;
-        tip.textContent = `Headus ${Math.round(hit.value)}/100`;
-      });
-      mapObj.getCanvas().addEventListener("mouseleave", () => {
         if (tipRef.current) tipRef.current.style.display = "none";
-      });
+      };
+      canvas.addEventListener("mousemove", onMouseMove);
+      canvas.addEventListener("mouseleave", onMouseLeave);
 
-      map = { remove: () => mapObj.remove() };
+      map = {
+        remove: () => {
+          if (hoverRaf !== null) {
+            cancelAnimationFrame(hoverRaf);
+            hoverRaf = null;
+          }
+          canvas.removeEventListener("mousemove", onMouseMove);
+          canvas.removeEventListener("mouseleave", onMouseLeave);
+          mapObj.remove();
+        },
+      };
     })();
     return () => {
       cancelled = true;
@@ -785,7 +872,7 @@ export function ValueHeatMap({
         aria-label={`Legend: ${goodLabel}; ${badLabel}`}
         style={{
           height: 12,
-          background: lutCssGradient(),
+          background: LEGEND_GRADIENT,
           marginTop: 8,
         }}
       />

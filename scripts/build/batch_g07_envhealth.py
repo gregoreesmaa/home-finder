@@ -181,60 +181,174 @@ def _is_closed(coords):
     return len(coords) > 1 and coords[0] == coords[-1]
 
 
-def read_industrial_points(snap):
-    """Industrial-area ring points (harju-amenities.geojson sidecar).
+def ring_scan_cells(grid, ring):
+    """Cell ids whose centre falls strictly inside the ring (even-odd).
 
-    Same 54-area source set the GENV lowspec layer stamps (verified
-    2026-09-12: 54 landuse=industrial features). Polygons yield
-    stride-sampled outer-ring points (interior coverage comes free:
-    a distance field only needs the boundary); densified to ~50 m so
-    long straight fences stamp continuous cells.
-    Returns ([(lon, lat)], {"areas": n}).
+    Scanline over the ring's row span: row/ring crossings sorted, cells
+    filled between pairs. Holes are not cut (conservative, documented).
     """
+    lons = [p[0] for p in ring]
+    lats = [p[1] for p in ring]
+    minlon, minlat, _, _ = grid.bbox
+    ix0 = max(0, int((min(lons) - minlon) * LON_KM * 1000 / grid.step))
+    ix1 = min(grid.cols - 1, int((max(lons) - minlon) * LON_KM * 1000 / grid.step))
+    iy0 = max(0, int((min(lats) - minlat) * LAT_KM * 1000 / grid.step))
+    iy1 = min(grid.rows - 1, int((max(lats) - minlat) * LAT_KM * 1000 / grid.step))
+    cells = set()
+    n = len(ring)
+    for iy in range(iy0, iy1 + 1):
+        lat = minlat + (iy + 0.5) * grid.step / 1000 / LAT_KM
+        xs = []
+        for i in range(n):
+            x1, y1 = ring[i]
+            x2, y2 = ring[(i + 1) % n]
+            if (y1 > lat) != (y2 > lat):
+                xs.append(x1 + (lat - y1) / (y2 - y1) * (x2 - x1))
+        xs.sort()
+        for j in range(0, len(xs) - 1, 2):
+            xa, xb = xs[j], xs[j + 1]
+            # Cell centre strictly inside: first centre with clon > xa.
+            ka = max(ix0, int(math.floor((xa - minlon) * LON_KM * 1000
+                                         / grid.step - 0.5)) + 1)
+            kb = min(ix1, int(math.ceil((xb - minlon) * LON_KM * 1000
+                                        / grid.step - 0.5)) - 1)
+            for ix in range(ka, kb + 1):
+                cells.add(iy * grid.cols + ix)
+    return cells
+
+
+def cells_of_geoms(grid, rings, points, step_km=0.05):
+    """Source cells: polygon interiors (scanline) + densified edges + points."""
+    cells = set()
+    for ring in rings:
+        if len(ring) >= 4:
+            cells.update(ring_scan_cells(grid, ring))
+        closed = ring if _is_closed(ring) else list(ring) + [ring[0]]
+        for lon, lat in _densify_line(closed, step_km=step_km):
+            k = grid.cell_of(lon, lat)
+            if k is not None:
+                cells.add(k)
+    for lon, lat in points:
+        k = grid.cell_of(lon, lat)
+        if k is not None:
+            cells.add(k)
+    return cells
+
+
+def _iter_geojson_features(path):
+    """Yield Feature dicts from either a FeatureCollection or NDJSON file."""
+    with open(path, encoding="utf-8") as f:
+        head = ""
+        while True:
+            ch = f.read(1)
+            if not ch:
+                return
+            if not ch.isspace():
+                head = ch
+                break
+        f.seek(0)
+        if head == "{":
+            # Check whether it's a FeatureCollection or line-per-Feature NDJSON.
+            first_line = f.readline().strip().rstrip(",")
+            f.seek(0)
+            try:
+                obj = json.loads(first_line)
+                if isinstance(obj, dict) and obj.get("type") == "Feature":
+                    for line in f:
+                        line = line.strip().rstrip(",")
+                        if not line.startswith("{"):
+                            continue
+                        try:
+                            feat = json.loads(line)
+                        except ValueError:
+                            continue
+                        if isinstance(feat, dict) and feat.get("type") == "Feature":
+                            yield feat
+                    return
+            except ValueError:
+                pass
+            doc = json.load(f)
+            feats = doc["features"] if isinstance(doc, dict) else doc
+            for feat in feats:
+                if isinstance(feat, dict) and feat.get("type") == "Feature":
+                    yield feat
+        else:
+            for line in f:
+                line = line.strip().rstrip(",")
+                if not line.startswith("{"):
+                    continue
+                try:
+                    feat = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(feat, dict) and feat.get("type") == "Feature":
+                    yield feat
+
+
+def read_industrial_geoms(snap):
+    """Industrial-area outer rings + edge/point samples.
+
+    Prefers derived-industrial.geojson (full PBF export of landuse=industrial
+    polygons); falls back to harju-amenities.geojson for hermetic unit tests.
+    Returns ([[(lon, lat)]], [(lon, lat)], {"areas": n}).
+    """
+    derived = os.path.join(snap, "osm", "derived-industrial.geojson")
+    src = derived if os.path.exists(derived) else _need(
+        snap, "osm", "harju-amenities.geojson")
+    rings = []
     pts = []
     areas = 0
-    with open(_need(snap, "osm", "harju-amenities.geojson"),
-              encoding="utf-8") as f:
-        for line in f:
-            line = line.strip().rstrip(",")
-            if not line.startswith("{"):
+    for feat in _iter_geojson_features(src):
+        if (feat.get("properties") or {}).get("landuse") != "industrial":
+            continue
+        geom = feat.get("geometry") or {}
+        gtype = geom.get("type")
+        coords = geom.get("coordinates")
+        if not coords:
+            continue
+        if gtype == "Point":
+            pts.append((coords[0], coords[1]))
+            areas += 1
+        elif gtype in ("Polygon", "MultiPolygon"):
+            outer_rings = [coords[0]] if gtype == "Polygon" \
+                else [p[0] for p in coords if p and p[0]]
+            for ring in outer_rings:
+                co = [(c[0], c[1]) for c in ring]
+                if len(co) >= 4:
+                    rings.append(co)
+                samp = co[:: max(1, len(co) // 50)]
+                pts.extend(_densify_line(samp))
+            areas += 1
+        elif gtype == "LineString":
+            co = [(c[0], c[1]) for c in coords]
+            if _is_closed(co):
                 continue
-            try:
-                feat = json.loads(line)
-            except ValueError:
-                continue
-            if feat.get("type") != "Feature":
-                continue
-            if (feat.get("properties") or {}).get("landuse") != "industrial":
-                continue
-            geom = feat.get("geometry") or {}
-            coords = geom.get("coordinates")
-            if geom.get("type") == "Point" and coords:
-                pts.append((coords[0], coords[1]))
-                areas += 1
-            elif geom.get("type") in ("Polygon", "MultiPolygon") and coords:
-                rings = [coords[0]] if geom["type"] == "Polygon" \
-                    else [p[0] for p in coords if p]
-                for ring in rings:
-                    samp = [(c[0], c[1])
-                            for c in ring[:: max(1, len(ring) // 50)]]
-                    pts.extend(_densify_line(samp))
-                areas += 1
-    return pts, {"areas": areas}
+            pts.extend(_densify_line(co))
+            areas += 1
+    return rings, pts, {"areas": areas}
 
 
-def read_odor_points(snap):
-    """Wastewater-plant + landfill source points (derived-odor.geojson).
+def read_industrial_points(snap):
+    """Industrial-area ring points (backwards-compatible wrapper)."""
+    _rings, pts, stats = read_industrial_geoms(snap)
+    return pts, stats
 
-    Keeps tagged MultiPolygons (ring-sampled), genuinely OPEN tagged
+
+def read_odor_geoms(snap):
+    """Wastewater-plant + landfill outer rings + points (derived-odor.geojson).
+
+    Keeps tagged Polygons/MultiPolygons (outer rings for scanline interior
+    fill + <=50 m densified edge stamping), genuinely OPEN tagged
     LineStrings (densified) and tagged Points; drops closed-way
     LineString twins (same area re-emitted) and untagged member objects
-    pulled in for relation completeness. Returns ([(lon, lat)], stats).
+    pulled in for relation completeness. Returns ([[(lon, lat)]],
+    [(lon, lat)], stats).
     """
     with open(_need(snap, "osm", "derived-odor.geojson"),
               encoding="utf-8") as f:
         d = json.load(f)
     feats = d["features"] if isinstance(d, dict) else d
+    rings = []
     pts = []
     stats = {"plants": 0, "landfills": 0, "twins_dropped": 0,
              "untagged_dropped": 0}
@@ -257,13 +371,14 @@ def read_odor_points(snap):
         if gtype == "Point":
             pts.append((coords[0], coords[1]))
             stats[key] += 1
-        elif gtype == "MultiPolygon":
-            for poly in coords:
-                if not poly:
-                    continue
-                ring = poly[0]
-                pts.extend((c[0], c[1])
-                           for c in ring[:: max(1, len(ring) // 50)])
+        elif gtype in ("Polygon", "MultiPolygon"):
+            outer_rings = [coords[0]] if gtype == "Polygon" \
+                else [poly[0] for poly in coords if poly and poly[0]]
+            for ring in outer_rings:
+                co = [(c[0], c[1]) for c in ring]
+                if len(co) >= 4:
+                    rings.append(co)
+                pts.extend(co[:: max(1, len(co) // 50)])
             stats[key] += 1
         elif gtype == "LineString":
             co = [(c[0], c[1]) for c in coords]
@@ -274,6 +389,12 @@ def read_odor_points(snap):
             stats[key] += 1
         else:
             stats["untagged_dropped"] += 1
+    return rings, pts, stats
+
+
+def read_odor_points(snap):
+    """Wastewater-plant + landfill source points (backwards-compatible wrapper)."""
+    _rings, pts, stats = read_odor_geoms(snap)
     return pts, stats
 
 
@@ -405,19 +526,21 @@ def write_points(outdir, layer, points):
 
 
 def build_all(snap, grid):
-    """Source points -> per-layer byte masters. Returns ({layer: bytes}, pts)."""
+    """Source geoms -> per-layer byte masters. Returns ({layer: bytes}, pts)."""
     t0 = time.time()
-    print("industrial: reading amenity sidecar...", flush=True)
-    ind_pts, ind_stats = read_industrial_points(snap)
-    print("industrial=%s raw_pts=%d" % (ind_stats, len(ind_pts)), flush=True)
+    print("industrial: reading derived-industrial/amenity sidecar...", flush=True)
+    ind_rings, ind_pts, ind_stats = read_industrial_geoms(snap)
+    print("industrial=%s rings=%d raw_pts=%d" % (
+        ind_stats, len(ind_rings), len(ind_pts)), flush=True)
     print("odor: reading derived-odor.geojson...", flush=True)
-    odor_pts, odor_stats = read_odor_points(snap)
-    print("odor=%s raw_pts=%d" % (odor_stats, len(odor_pts)), flush=True)
+    odor_rings, odor_pts, odor_stats = read_odor_geoms(snap)
+    print("odor=%s rings=%d raw_pts=%d" % (
+        odor_stats, len(odor_rings), len(odor_pts)), flush=True)
 
     print("dijkstra: industrial...", flush=True)
-    d_ind = dijkstra_km(grid, cells_of_points(grid, ind_pts))
+    d_ind = dijkstra_km(grid, cells_of_geoms(grid, ind_rings, ind_pts))
     print("dijkstra: odor...", flush=True)
-    d_odor = dijkstra_km(grid, cells_of_points(grid, odor_pts))
+    d_odor = dijkstra_km(grid, cells_of_geoms(grid, odor_rings, odor_pts))
     print("fields ready (%.1fs)" % (time.time() - t0), flush=True)
 
     out = {}

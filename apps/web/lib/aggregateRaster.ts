@@ -121,17 +121,25 @@ export function combineStandardRasters(
   const active = layers.filter(
     (l) => Number.isFinite(l.weight) && l.weight > 0 && conformsToGrid(l.raster, grid),
   );
-  if (active.length === 0) {
+  const m = active.length;
+  if (m === 0) {
     return { cols, rows, bbox: { ...bbox }, mean, spread, known };
+  }
+  const byteArrays: Uint8Array[] = new Array(m);
+  const weights = new Float64Array(m);
+  for (let i = 0; i < m; i++) {
+    byteArrays[i] = active[i].raster.bytes;
+    weights[i] = active[i].weight;
   }
   for (let k = 0; k < n; k++) {
     let wSum = 0;
     let acc = 0;
+    let c = 0;
     // Raw weighted mean of the known values: the disagreement
     // baseline, identical for every mode (a mode must never fake
     // consensus or dissent — spread measures the layers, not the
     // blend math).
-    let rawMean = 0;
+    let rawSum = 0;
     if (mode === "multiply") {
       // Weighted geometric mean (AND-like): every known layer must
       // rate the cell well for the cell to read well. A known 0 from
@@ -139,16 +147,18 @@ export function combineStandardRasters(
       // the mode label ("range AND").
       let logSum = 0;
       let zeroed = false;
-      for (const l of active) {
-        const b = l.raster.bytes[k];
+      for (let i = 0; i < m; i++) {
+        const b = byteArrays[i][k];
         if (b === STANDARD_UNKNOWN) continue;
+        const w = weights[i];
+        rawSum += w * b;
+        wSum += w;
+        c++;
         if (b <= 0) {
           zeroed = true;
-          wSum += l.weight;
           continue;
         }
-        logSum += l.weight * Math.log(b / 100);
-        wSum += l.weight;
+        logSum += w * Math.log(b / 100);
       }
       if (wSum > 0) acc = zeroed ? 0 : 100 * Math.exp(logSum / wSum);
     } else if (mode === "overlay") {
@@ -160,50 +170,50 @@ export function combineStandardRasters(
       // 50 a lone full-strength coat reproduces its layer exactly
       // (overlay(0.5, x) = x), so single coverage never shifts color.
       let cellW = 0;
-      for (const l of active) {
-        if (l.raster.bytes[k] !== STANDARD_UNKNOWN) cellW += l.weight;
-      }
-      acc = 50;
-      for (const l of active) {
-        const b = l.raster.bytes[k];
+      for (let i = 0; i < m; i++) {
+        const b = byteArrays[i][k];
         if (b === STANDARD_UNKNOWN) continue;
-        const alpha = cellW > 0 ? l.weight / cellW : 0;
-        acc = lerp(acc, 100 * overlayBlend(acc / 100, b / 100), alpha);
-        wSum += l.weight;
+        const w = weights[i];
+        cellW += w;
+        rawSum += w * b;
+        c++;
+      }
+      if (cellW > 0) {
+        acc = 50;
+        for (let i = 0; i < m; i++) {
+          const b = byteArrays[i][k];
+          if (b === STANDARD_UNKNOWN) continue;
+          const alpha = weights[i] / cellW;
+          acc = lerp(acc, 100 * overlayBlend(acc / 100, b / 100), alpha);
+        }
+        wSum = cellW;
       }
     } else {
-      for (const l of active) {
-        const b = l.raster.bytes[k];
+      for (let i = 0; i < m; i++) {
+        const b = byteArrays[i][k];
         if (b === STANDARD_UNKNOWN) continue;
-        acc += l.weight * b;
-        wSum += l.weight;
+        const w = weights[i];
+        acc += w * b;
+        wSum += w;
+        c++;
       }
       if (wSum > 0) acc /= wSum;
     }
     if (wSum === 0) continue; // no layer knows this cell: stays NaN
     mean[k] = acc;
-    for (const l of active) {
-      const b = l.raster.bytes[k];
-      if (b === STANDARD_UNKNOWN) continue;
-      rawMean += l.weight * b;
-    }
-    rawMean /= wSum;
+    // known counts layers, not weight: "12 kihti" on hover.
+    known[k] = c;
+    const rawMean = mode === "average" ? acc : rawSum / wSum;
     // Weighted disagreement around the raw mean over the same known
     // set, whatever the mode.
     let vSum = 0;
-    for (const l of active) {
-      const b = l.raster.bytes[k];
+    for (let i = 0; i < m; i++) {
+      const b = byteArrays[i][k];
       if (b === STANDARD_UNKNOWN) continue;
       const d = b - rawMean;
-      vSum += l.weight * d * d;
+      vSum += weights[i] * d * d;
     }
     spread[k] = Math.sqrt(vSum / wSum);
-    // known counts layers, not weight: "12 kihti" on hover.
-    let c = 0;
-    for (const l of active) {
-      if (l.raster.bytes[k] !== STANDARD_UNKNOWN) c++;
-    }
-    known[k] = c;
   }
   return { cols, rows, bbox: { ...bbox }, mean, spread, known };
 }
@@ -352,25 +362,75 @@ export function aggregateToRgba(
   scale?: ViewportScale | null,
   water?: Uint8Array | null,
 ): Uint8ClampedArray {
-  const out = new Uint8ClampedArray(f.cols * f.rows * 4);
-  for (let k = 0; k < f.cols * f.rows; k++) {
+  const total = f.cols * f.rows;
+  const out = new Uint8ClampedArray(total * 4);
+  const meanArr = f.mean;
+  const spreadArr = f.spread;
+  const knownArr = f.known;
+  const scaleMin = scale ? scale.min : 0;
+  const scaleSpan = scale ? scale.max - scale.min : 0;
+  const hasScaleSpan = Boolean(scale && scaleSpan > 1e-9);
+  const hasRelSpread =
+    scale?.spreadLow !== undefined &&
+    scale?.spreadHigh !== undefined &&
+    scale.spreadHigh - scale.spreadLow > 1e-6;
+  const spreadLow = hasRelSpread ? scale!.spreadLow! : 0;
+  const spreadSpan = hasRelSpread ? scale!.spreadHigh! - scale!.spreadLow! : 0;
+  const wR = WATER_BLUE[0];
+  const wG = WATER_BLUE[1];
+  const wB = WATER_BLUE[2];
+  const oR = AGREE_ORANGE[0];
+  const oG = AGREE_ORANGE[1];
+  const oB = AGREE_ORANGE[2];
+
+  for (let k = 0; k < total; k++) {
     const o = k * 4;
-    const m = f.mean[k];
-    if (!Number.isFinite(m) || f.known[k] === 0) {
+    const m = meanArr[k];
+    if (!Number.isFinite(m) || knownArr[k] === 0) {
       out[o + 3] = 0;
       continue;
     }
     if (water && water[k] === 1) {
-      out[o] = WATER_BLUE[0];
-      out[o + 1] = WATER_BLUE[1];
-      out[o + 2] = WATER_BLUE[2];
+      out[o] = wR;
+      out[o + 1] = wG;
+      out[o + 2] = wB;
       out[o + 3] = AGREE_ALPHA;
       continue;
     }
-    const [r, g, b] = agreementColorFor(m, f.spread[k], scale);
-    out[o] = Math.round(r);
-    out[o + 1] = Math.round(g);
-    out[o + 2] = Math.round(b);
+    const v = hasScaleSpan
+      ? Math.min(100, Math.max(0, ((m - scaleMin) / scaleSpan) * 100))
+      : Math.min(100, Math.max(0, m));
+    let r: number;
+    let g: number;
+    let b: number;
+    if (v <= 25) {
+      const s = v / 25;
+      r = AGREE_RED[0] + (AGREE_RED_ORANGE[0] - AGREE_RED[0]) * s;
+      g = AGREE_RED[1] + (AGREE_RED_ORANGE[1] - AGREE_RED[1]) * s;
+      b = AGREE_RED[2] + (AGREE_RED_ORANGE[2] - AGREE_RED[2]) * s;
+    } else if (v <= 50) {
+      const s = (v - 25) / 25;
+      r = AGREE_RED_ORANGE[0] + (oR - AGREE_RED_ORANGE[0]) * s;
+      g = AGREE_RED_ORANGE[1] + (oG - AGREE_RED_ORANGE[1]) * s;
+      b = AGREE_RED_ORANGE[2] + (oB - AGREE_RED_ORANGE[2]) * s;
+    } else if (v <= 75) {
+      const s = (v - 50) / 25;
+      r = oR + (AGREE_LIME[0] - oR) * s;
+      g = oG + (AGREE_LIME[1] - oG) * s;
+      b = oB + (AGREE_LIME[2] - oB) * s;
+    } else {
+      const s = (v - 75) / 25;
+      r = AGREE_LIME[0] + (AGREE_GREEN[0] - AGREE_LIME[0]) * s;
+      g = AGREE_LIME[1] + (AGREE_GREEN[1] - AGREE_LIME[1]) * s;
+      b = AGREE_LIME[2] + (AGREE_GREEN[2] - AGREE_LIME[2]) * s;
+    }
+    const sp = spreadArr[k];
+    const t = hasRelSpread
+      ? Math.min(CONTEST_MAX_PULL, Math.max(0, ((sp - spreadLow) / spreadSpan) * CONTEST_MAX_PULL))
+      : Math.min(CONTEST_MAX_PULL, Math.max(0, sp / CONTEST_SPREAD));
+    out[o] = Math.round(r + (oR - r) * t);
+    out[o + 1] = Math.round(g + (oG - g) * t);
+    out[o + 2] = Math.round(b + (oB - b) * t);
     out[o + 3] = AGREE_ALPHA;
   }
   return out;

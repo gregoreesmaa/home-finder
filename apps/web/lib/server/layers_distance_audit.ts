@@ -189,6 +189,10 @@ const GRID: ReadonlySet<string> = new Set([
   "privroad",
   "strsat",
   "rentbleed",
+  // GENV-HOOK (#124): exact-grid Dijkstra exposure proxies (vibration/lowspec/flightcorr).
+  "vibration",
+  "lowspec",
+  "flightcorr",
 ]);
 const COUNT: ReadonlySet<string> = new Set([
   "gardens",
@@ -213,6 +217,9 @@ const COUNT: ReadonlySet<string> = new Set([
   "carfriction",
   "blockwalk",
   "darkness",
+  // GENV-HOOK (#124): Euclidean density exposure proxies (darksky/coolisland).
+  "darksky",
+  "coolisland",
 ]);
 const UTIL_WALK: ReadonlySet<string> = new Set(["fiber", "waste", "water"]);
 const SPORT = new Set<string>(SPORT_LAYER_IDS);
