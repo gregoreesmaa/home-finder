@@ -902,6 +902,16 @@ import {
   genvBonusSpec,
   type GenvLayerId,
 } from "./layers_genv";
+// TRANSITCONN-HOOK: GTFS stop-graph connectivity + travel-speed layer
+// lives in ./layers_transitconn (self-contained, no runtime cycle).
+import {
+  TRANSITCONN_DECAY_KM,
+  TRANSITCONN_LAYERS,
+  TRANSITCONN_TAGS,
+  isTransitconnLayerId,
+  transitconnBonusSpec,
+  type TransitconnLayerId,
+} from "./layers_transitconn";
 
 export type LayerId =
   | "parks"
@@ -1122,7 +1132,9 @@ export type LayerId =
   | DelayLayerId
   // GENV-HOOK (#124): environmental-exposure proxy ids (./layers_genv:
   // p234 vibration, p408 lowspec, p445 flightcorr, p63 darksky, p181 coolisland).
-  | GenvLayerId;
+  | GenvLayerId
+  // TRANSITCONN-HOOK: GTFS connectivity + travel-speed id (./layers_transitconn).
+  | TransitconnLayerId;
 
 export interface BBoxLike {
   minlon: number;
@@ -1436,6 +1448,8 @@ const DECAY_KM: Record<LayerId, number> = {
   ...OUTAGE_DECAY,
   // GENV-HOOK (#124): environmental-exposure proxy radii (see layers_genv.ts GENV_DECAY_KM).
   ...GENV_DECAY_KM,
+  // TRANSITCONN-HOOK: GTFS connectivity decay radius (see layers_transitconn.ts TRANSITCONN_DECAY_KM).
+  ...TRANSITCONN_DECAY_KM,
 };
 
 /** Meaningful influence radius in km: drives scoring decay and the map field. */
@@ -1759,6 +1773,8 @@ export const LAYERS: LayerDef[] = [
   // GENV-HOOK (#124): environmental-exposure proxy defs (p234/p408/p445/p63/p181)
   // from ./layers_genv.
   ...GENV_LAYERS,
+  // TRANSITCONN-HOOK: GTFS connectivity + travel-speed def from ./layers_transitconn.
+  ...TRANSITCONN_LAYERS,
 ];
 
 /**
@@ -1999,6 +2015,8 @@ const TAGS: Record<LayerId, string> = {
   ...OUTAGE_TAGS,
   // GENV-HOOK (#124): environmental-exposure source queries (see layers_genv.ts GENV_TAGS).
   ...GENV_TAGS,
+  // TRANSITCONN-HOOK: GTFS connectivity source query (see layers_transitconn.ts TRANSITCONN_TAGS).
+  ...TRANSITCONN_TAGS,
 };
 
 /** Overpass QL for the layer inside the bbox (south,west,north,east). */
@@ -2538,6 +2556,8 @@ export function bonusSpecFor(layer: LayerId): BonusSpec {
   if (isOutageLayerId(layer)) return outageBonusSpecFor(layer);
   // GENV-HOOK (#124): environmental-exposure proxy specs live in ./layers_genv.
   if (layer in GENV_DECAY_KM) return genvBonusSpec(layer as GenvLayerId);
+  // TRANSITCONN-HOOK: GTFS connectivity + travel-speed spec lives in ./layers_transitconn.
+  if (isTransitconnLayerId(layer)) return transitconnBonusSpec(layer);
   throw new Error(`unknown layer: ${layer}`);
 }
 

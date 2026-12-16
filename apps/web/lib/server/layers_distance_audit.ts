@@ -220,6 +220,8 @@ const COUNT: ReadonlySet<string> = new Set([
   // GENV-HOOK (#124): Euclidean density exposure proxies (darksky/coolisland).
   "darksky",
   "coolisland",
+  // TRANSITCONN-HOOK: GTFS stop-graph connectivity + travel-speed Euclidean density master.
+  "transitconn",
 ]);
 const UTIL_WALK: ReadonlySet<string> = new Set(["fiber", "waste", "water"]);
 const SPORT = new Set<string>(SPORT_LAYER_IDS);

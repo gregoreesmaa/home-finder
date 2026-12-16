@@ -59,21 +59,52 @@ import { SHED_BUDGET_SCORE } from "../lib/layers_p4_tomtom_sheds";
 const TALLINN_CENTER: [number, number] = [24.7536, 59.437];
 const TALLINN_ZOOM = 11.4;
 // Covers 100% of Tallinn (Kakumäe, Nõmme, Lasnamäe, Pirita, Viimsi, Paljassaare)
-// at ~60 m/cell (420 cols over ~26 km) so street-level zoom stays crisp with
-// zero refetch or color shift.
+// in one fetch; zooming in auto-sharpens renderBbox without refetch or color shift.
 const TALLINN_DATA_BBOX: BBoxLike = {
   minlon: 24.52,
   minlat: 59.33,
   maxlon: 24.98,
   maxlat: 59.54,
 };
-const DISCOVERY_MAX_COLS = 420;
-const ABSOLUTE_DISCOVERY_SCALE: ViewportScale = {
-  min: 35,
-  max: 78,
-  spreadLow: 10,
-  spreadHigh: 32,
-};
+const OVERVIEW_MAX_COLS = 360;
+const ZOOMED_MAX_COLS = 280;
+const BBOX_EQ_EPS = 1e-6;
+
+function bboxEquals(a: BBoxLike, b: BBoxLike): boolean {
+  if (a === b) return true;
+  return (
+    Math.abs(a.minlon - b.minlon) <= BBOX_EQ_EPS &&
+    Math.abs(a.minlat - b.minlat) <= BBOX_EQ_EPS &&
+    Math.abs(a.maxlon - b.maxlon) <= BBOX_EQ_EPS &&
+    Math.abs(a.maxlat - b.maxlat) <= BBOX_EQ_EPS
+  );
+}
+
+function isOutsideBbox(view: BBoxLike, container: BBoxLike): boolean {
+  return (
+    view.minlon < container.minlon ||
+    view.maxlon > container.maxlon ||
+    view.minlat < container.minlat ||
+    view.maxlat > container.maxlat
+  );
+}
+
+function clampPaddedBbox(
+  view: BBoxLike,
+  bounds: BBoxLike,
+  padFraction = 0.1,
+): BBoxLike {
+  const padLon = Math.max(0, view.maxlon - view.minlon) * padFraction;
+  const padLat = Math.max(0, view.maxlat - view.minlat) * padFraction;
+  const minlon = Math.max(bounds.minlon, view.minlon - padLon);
+  const maxlon = Math.min(bounds.maxlon, view.maxlon + padLon);
+  const minlat = Math.max(bounds.minlat, view.minlat - padLat);
+  const maxlat = Math.min(bounds.maxlat, view.maxlat + padLat);
+  if (!(maxlon > minlon) || !(maxlat > minlat)) {
+    return bounds;
+  }
+  return { minlon, minlat, maxlon, maxlat };
+}
 
 function shouldRefetchBbox(fetched: BBoxLike, nextView: BBoxLike): boolean {
   const cx = (nextView.minlon + nextView.maxlon) / 2;
@@ -1091,6 +1122,7 @@ const InspectorCard = memo(function InspectorCard({
 export default function TallinnDiscoveryPage() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [fetchedBbox, setFetchedBbox] = useState<BBoxLike>(TALLINN_DATA_BBOX);
+  const [renderBbox, setRenderBbox] = useState<BBoxLike>(TALLINN_DATA_BBOX);
   const [view, setView] = useState<BBoxLike>(TALLINN_DATA_BBOX);
   const [feeds, setFeeds] = useState<LayerFeed[]>([]);
   const [loadedCount, setLoadedCount] = useState(0);
@@ -1115,6 +1147,8 @@ export default function TallinnDiscoveryPage() {
   const requestRef = useRef(0);
   const pinSeqRef = useRef(1);
   const fetchedBboxRef = useRef<BBoxLike>(TALLINN_DATA_BBOX);
+  const renderBboxRef = useRef<BBoxLike>(TALLINN_DATA_BBOX);
+  const tallinnScaleRef = useRef<ViewportScale | null>(null);
 
   const mapDiv = useRef<HTMLDivElement>(null);
   const mapRef = useRef<import("maplibre-gl").Map | null>(null);
@@ -1192,7 +1226,7 @@ export default function TallinnDiscoveryPage() {
       }
     });
 
-    const fetchGrid = aggregateGridFor(fetchedBbox, DISCOVERY_MAX_COLS);
+    const fetchGrid = aggregateGridFor(fetchedBbox, OVERVIEW_MAX_COLS);
     const bboxKey = feedBboxKey(fetchedBbox);
     const results: (LayerFeed | null)[] = new Array(eligible.length).fill(null);
     const pendingIndices: number[] = [];
@@ -1352,9 +1386,14 @@ export default function TallinnDiscoveryPage() {
   }, [fetchedBbox]);
 
   // Memoize standard raster builds on [feeds, grid] only.
+  const isOverview = bboxEquals(renderBbox, fetchedBbox);
   const grid = useMemo(
-    () => aggregateGridFor(fetchedBbox, DISCOVERY_MAX_COLS),
-    [fetchedBbox],
+    () =>
+      aggregateGridFor(
+        renderBbox,
+        isOverview ? OVERVIEW_MAX_COLS : ZOOMED_MAX_COLS,
+      ),
+    [renderBbox, isOverview],
   );
   const built = useMemo(() => buildStandardRasters(feeds, grid), [feeds, grid]);
   const mask = useMemo(() => waterMaskFor(grid), [grid]);
@@ -1381,9 +1420,19 @@ export default function TallinnDiscoveryPage() {
     });
   }, [built, grid, deferred, mask]);
 
-  // Absolute calibrated scale stays constant across pans/zooms so a 74-point spot
-  // keeps the exact same green at Estonia, Tallinn, and street zoom with zero
-  // WebGL texture rebuilds. Unchecked switches to local viewport recalibration.
+  // Calibrate the locked reference scale dynamically from the full fetchedBbox
+  // (Tallinn overview) p5–p95 so Tallinn always spans Red -> Amber -> Green,
+  // and reuse that exact scale when zoomed into a sharpened sub-bbox (0 color shift).
+  const tallinnScale = useMemo<ViewportScale | null>(() => {
+    if (!discovery) return tallinnScaleRef.current;
+    if (isOverview) {
+      const next = viewportScaleFor(discovery.field, mask);
+      if (next) tallinnScaleRef.current = next;
+      return next ?? tallinnScaleRef.current;
+    }
+    return tallinnScaleRef.current ?? viewportScaleFor(discovery.field, mask);
+  }, [discovery, mask, isOverview]);
+
   const unlockedScaleValue = useMemo(
     () =>
       !discovery || lockedScale
@@ -1391,7 +1440,7 @@ export default function TallinnDiscoveryPage() {
         : viewportScaleForSubBbox(discovery.field, view, mask),
     [discovery, mask, lockedScale, view],
   );
-  const scale = lockedScale ? ABSOLUTE_DISCOVERY_SCALE : unlockedScaleValue;
+  const scale = lockedScale ? tallinnScale : unlockedScaleValue;
   scaleRef.current = scale;
 
   // Push updated RGBA heatmap field to ValueHeatLayer.
@@ -1473,7 +1522,9 @@ export default function TallinnDiscoveryPage() {
           setView(nextView);
           if (shouldRefetchBbox(fetchedBboxRef.current, nextView)) {
             fetchedBboxRef.current = nextView;
+            renderBboxRef.current = nextView;
             setFetchedBbox(nextView);
+            setRenderBbox(nextView);
           }
         }
 
@@ -1482,11 +1533,7 @@ export default function TallinnDiscoveryPage() {
           const b = d.field.bbox;
           const m = maskRef.current;
           layer.setField(
-            aggregateToRgba(
-              d.field,
-              scaleRef.current ?? ABSOLUTE_DISCOVERY_SCALE,
-              m,
-            ),
+            aggregateToRgba(d.field, scaleRef.current, m),
             d.field.cols,
             d.field.rows,
             [b.minlon, b.minlat, b.maxlon, b.maxlat],
@@ -1509,7 +1556,31 @@ export default function TallinnDiscoveryPage() {
           const currentFetched = fetchedBboxRef.current;
           if (shouldRefetchBbox(currentFetched, nextView)) {
             fetchedBboxRef.current = nextView;
+            renderBboxRef.current = nextView;
             setFetchedBbox(nextView);
+            setRenderBbox(nextView);
+          } else {
+            const viewSpanLon = nextView.maxlon - nextView.minlon;
+            const fetchedSpanLon =
+              currentFetched.maxlon - currentFetched.minlon;
+            const currentRender = renderBboxRef.current;
+            const renderSpanLon = currentRender.maxlon - currentRender.minlon;
+
+            if (viewSpanLon > fetchedSpanLon * 0.65) {
+              if (!bboxEquals(currentRender, currentFetched)) {
+                renderBboxRef.current = currentFetched;
+                setRenderBbox(currentFetched);
+              }
+            } else if (
+              viewSpanLon < renderSpanLon * 0.55 ||
+              isOutsideBbox(nextView, currentRender)
+            ) {
+              const refined = clampPaddedBbox(nextView, currentFetched, 0.1);
+              if (!bboxEquals(currentRender, refined)) {
+                renderBboxRef.current = refined;
+                setRenderBbox(refined);
+              }
+            }
           }
           try {
             const c = mapObj.getCenter();
@@ -1523,7 +1594,7 @@ export default function TallinnDiscoveryPage() {
           } catch {
             // Best-effort deep-link sync.
           }
-        }, 600);
+        }, 400);
       };
 
       mapObj.on("moveend", schedule);
@@ -2023,7 +2094,7 @@ export default function TallinnDiscoveryPage() {
                 style={{ marginTop: 2 }}
               />
               <span>
-                <strong>Absoluutne värviskaala (35–78)</strong>
+                <strong>Fikseeritud Tallinna skaala</strong>
                 <span
                   style={{
                     display: "block",

@@ -116,8 +116,10 @@ describe("serving families (#762)", () => {
     // (104 generic; 173 + 1 = 174).
     // GENV-HOOK: 5 environmental-exposure proxy rasters ride
     // generic-snapshot-file (109 generic; 174 + 5 = 179).
+    // TRANSITCONN-HOOK: GTFS connectivity + travel-speed raster rides
+    // generic-snapshot-file (110 generic; 179 + 1 = 180).
     expect(fams).toEqual({
-      "generic-snapshot-file": 109,
+      "generic-snapshot-file": 110,
       "operator-cache": 6,
       "pole-live": 6,
       "dedicated-snapshot": 46,

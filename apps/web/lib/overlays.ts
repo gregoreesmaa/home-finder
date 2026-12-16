@@ -860,6 +860,9 @@ export function overlayColorFor(layer: LayerId): string {
       return "#1b1f3b";
     case "coolisland":
       return "#2a9d8f";
+    // TRANSITCONN-HOOK: GTFS connectivity + travel-speed marker (distinct-color test).
+    case "transitconn":
+      return "#0077b6";
   }
 }
 
@@ -1525,6 +1528,9 @@ export function overlayLegendFor(layer: LayerId): string {
       return "Valgusallikad (lit=yes + tänavalambid) · PÖÖRATUD tihedus-hinnang (pime taevas proksi, küllastus 120, VIIRS-satelliit puudub)";
     case "coolisland":
       return "Hooned ja teedevõrk + haljasboonus · PÖÖRATUD tihedus-hinnang (kuumasaare proksi, küllastus 120, termokaart puudub)";
+    // TRANSITCONN-HOOK: GTFS stop-graph connectivity + travel-speed legend (half 40, sigma 0.4 km).
+    case "transitconn":
+      return "Tallinna GTFS peatused (buss/troll/tramm/rong) · sqrt(sagedus × ligipääs) võtmesihtkohtadesse (Vanalinn/Viru, Balti jaam, Ülemiste/Lennujaam, Kristiine/Tondi, Kadriorg, TalTech; küllastus 40)";
   }
 }
 

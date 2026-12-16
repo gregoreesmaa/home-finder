@@ -303,6 +303,9 @@ import type { PoiPoint } from "../layers_p4_poi";
 // GENV-HOOK (#124): environmental-exposure proxy raster filenames live
 // in layers_genv.ts (county-only masters, GENV_NO_METRO).
 import { GENV_RASTER_FILE } from "../layers_genv";
+// TRANSITCONN-HOOK: GTFS stop-graph connectivity raster filename lives
+// in layers_transitconn.ts (county-only master, TRANSITCONN_NO_METRO).
+import { TRANSITCONN_RASTER_FILE } from "../layers_transitconn";
 
 /** Permanent as-of date of the local snapshot (all layers frozen together). */
 export const SNAPSHOT_AS_OF = "2026-09-12";
@@ -1826,6 +1829,8 @@ const RASTER_FILE: Record<LayerId, string> = {
   // GENV-HOOK (#124): environmental-exposure proxy rasters
   // (scripts/build/batch_genv_exposure.py).
   ...GENV_RASTER_FILE,
+  // TRANSITCONN-HOOK: GTFS stop-graph connectivity + travel-speed raster.
+  ...TRANSITCONN_RASTER_FILE,
 };
 
 /**
@@ -2068,6 +2073,9 @@ const GENV_EUCLIDEAN_MASTER: ReadonlySet<string> = new Set([
   "darksky",
   "coolisland",
 ]);
+// TRANSITCONN-HOOK: GTFS stop-graph connectivity master uses Euclidean
+// stop-to-cell kernel decay (sigma = 0.4 km) over scheduled stop scores.
+const TRANSITCONN_EUCLIDEAN_MASTER: ReadonlySet<string> = new Set(["transitconn"]);
 
 /**
  * 808-HOOK (#808): distance label a contract-passing master earns.
@@ -2108,7 +2116,8 @@ export function rasterDistanceLabel(layer: LayerId): TransitDistance {
     G07B_EUCLIDEAN_MASTER.has(layer) ||
     G07C_EUCLIDEAN_MASTER.has(layer) ||
     G07D_EUCLIDEAN_MASTER.has(layer) ||
-    GENV_EUCLIDEAN_MASTER.has(layer)
+    GENV_EUCLIDEAN_MASTER.has(layer) ||
+    TRANSITCONN_EUCLIDEAN_MASTER.has(layer)
   ) {
     return "euclidean";
   }
@@ -2511,6 +2520,8 @@ const METRO_PREFIX: Record<LayerId, string> = {
   flightcorr: "flightcorr-metro",
   darksky: "darksky-metro",
   coolisland: "coolisland-metro",
+  // TRANSITCONN-HOOK: county-only master (see layers_transitconn.ts TRANSITCONN_NO_METRO).
+  transitconn: "transitconn-metro",
 };
 
 /** Decoded county payloads (small); metro .u8 stays on disk per request. */

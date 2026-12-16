@@ -60,8 +60,9 @@ function pointInRing(lon: number, lat: number, ring: Ring): boolean {
     const yi = ring[i][1];
     const xj = ring[j][0];
     const yj = ring[j][1];
-    if (yi === yj) continue;
-    if (lat < Math.min(yi, yj) || lat > Math.max(yi, yj)) continue;
+    // Half-open y-interval prevents double-counting shared vertices, which
+    // otherwise flips parity across an entire horizontal scanline.
+    if ((yi > lat) === (yj > lat)) continue;
     const x = xi + ((lat - yi) / (yj - yi)) * (xj - xi);
     if (lon <= x) inside = !inside;
   }

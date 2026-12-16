@@ -236,6 +236,7 @@ export const STATIC_LAYER_IDS: LayerId[] = [
   "flightcorr",
   "darksky",
   "coolisland",
+  "transitconn",
 ];
 
 /** Temporal class per layer id (built from the three pinned lists). */

@@ -154,7 +154,8 @@ describe("overlay legend + colors", () => {
     // SHED-HOOK (#763) + DATEX-HOOK (#763) + INCIDENTS-HOOK (#763): +4 sheds +6 datex +1 incidents (162 + 11 = 173).
     // CARFRICTION-HOOK (#829): +1 carfriction restriction-friction layer (173 + 1 = 174).
     // GENV-HOOK (#124): +5 environmental-exposure proxy layers (174 + 5 = 179).
-    expect(ids).toHaveLength(179);
+    // TRANSITCONN-HOOK: +1 GTFS connectivity + travel-speed layer (179 + 1 = 180).
+    expect(ids).toHaveLength(180);
     for (const id of ids) {
       const legend = overlayLegendFor(id);
       expect(legend.length).toBeGreaterThan(10);
@@ -418,6 +419,9 @@ describe("overlay legend + colors", () => {
     expect(overlayLegendFor("flightcorr")).toContain("hooajalisus teadmata");
     expect(overlayLegendFor("darksky")).toContain("120");
     expect(overlayLegendFor("coolisland")).toContain("120");
+    // TRANSITCONN-HOOK: GTFS connectivity + travel-speed legend carries half 40 + formula.
+    expect(overlayLegendFor("transitconn")).toContain("40");
+    expect(overlayLegendFor("transitconn")).toContain("GTFS");
   });
 
   it("gives every layer a distinct marker color", () => {
@@ -480,7 +484,8 @@ describe("overlay legend + colors", () => {
     // SHED-HOOK (#763) + DATEX-HOOK (#763) + INCIDENTS-HOOK (#763): +11 distinct marker colors (162 + 11 = 173).
     // CARFRICTION-HOOK (#829): +1 carfriction barrier-concrete marker (173 + 1 = 174).
     // GENV-HOOK (#124): +5 environmental-exposure proxy markers (174 + 5 = 179).
-    expect(seen.size).toBe(179); // SILLY (#711): 142 shipped + silly x12 = 154.
+    // TRANSITCONN-HOOK: +1 GTFS connectivity + travel-speed marker (179 + 1 = 180).
+    expect(seen.size).toBe(180); // SILLY (#711): 142 shipped + silly x12 = 154.
     for (const c of seen) expect(c).toMatch(/^#[0-9a-f]{6}$/);
   });
 });

@@ -377,6 +377,8 @@ describe("layer registry", () => {
       "flightcorr",
       "darksky",
       "coolisland",
+      // TRANSITCONN-HOOK: GTFS connectivity + travel-speed raster.
+      "transitconn",
     ]);
     expect(LAYERS.find((l) => l.id === "parks")?.paramIds).toEqual([19]);
     expect(LAYERS.find((l) => l.id === "transit")?.paramIds).toEqual([15]);

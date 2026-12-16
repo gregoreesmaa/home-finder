@@ -56,7 +56,7 @@ describe("marukov registry (#486)", () => {
     // BUSMESH-HOOK (#769): +3 transfer-node window layers (159 + 3 = 162).
     // SHED-HOOK (#763) + DATEX-HOOK (#763) + INCIDENTS-HOOK (#763): +4 sheds +6 datex +1 incidents (162 + 11 = 173).
     // CARFRICTION-HOOK (#829): +1 carfriction restriction-friction layer (173 + 1 = 174).
-    expect(ids.length).toBe(179); // KPO (#626): 136 shipped + kpo = 137. // HARBOUR (#627): 135 shipped + harbour = 136.
+    expect(ids.length).toBe(180); // KPO (#626): 136 shipped + kpo = 137. // HARBOUR (#627): 135 shipped + harbour = 136.
     // DELAY-HOOK (#629): + 5 delay band overlays (137 + 5 = 142). // SILLY-HOOK (#711): +12 silly-bundle layers (142 + 12 = 154).
     for (const id of MARUKOV_LAYER_IDS) expect(ids).toContain(id);
   });

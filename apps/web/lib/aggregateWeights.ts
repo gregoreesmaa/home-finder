@@ -65,7 +65,8 @@ export const LAYER_CATEGORY: Record<LayerId, AggregateCategory> = {
   dailyshop: "stores",
   lastshop: "stores",
   antiques: "stores",
-  // transport (15 calibrated + 13 applier gap)
+  // transport (15 calibrated + 13 applier gap + transitconn)
+  transitconn: "transport",
   transit: "transport",
   busmesh: "transport", // gap default (no calib entry)
   "busmesh-sat": "transport", // gap default (no calib entry)
@@ -266,6 +267,7 @@ export const DEFAULT_WEIGHTS: Record<LayerId, number> = {
   lastshop: 1.5, // Last-shop desert warning flags genuine everyday-viability risk.
   antiques: 0.25, // Antique-shop proximity is niche retail, irrelevant to almost all movers.
   // ---- transport ----
+  transitconn: 2, // GTFS frequency + mode diversity × scheduled travel time to key Tallinn hubs.
   transit: 2, // Frequent-transit walk access drives daily commute for car-free and one-car households.
   busmesh: 1.5, // Weekday transfer-node depth refines base transit access; below transit/gtfsstops 2.0.
   "busmesh-sat": 0, // Flat/redundant weekend mesh; off by default after 20-shard audit.

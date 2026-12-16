@@ -65,6 +65,8 @@ describe("discoveryPillars registry integrity", () => {
     const validIds = new Set<string>(LAYERS.map((l) => l.id));
 
     expect(DISCOVERY_PILLAR_DEFS.map((d) => d.id)).toEqual([...DISCOVERY_PILLARS]);
+    const transitPillar = DISCOVERY_PILLAR_DEFS.find((d) => d.id === "transit");
+    expect(transitPillar?.layers[0]).toBe("transitconn");
 
     const seenPillarLayers = new Set<LayerId>();
     for (const def of DISCOVERY_PILLAR_DEFS) {

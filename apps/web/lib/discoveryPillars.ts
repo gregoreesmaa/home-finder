@@ -40,6 +40,7 @@ export const DISCOVERY_PILLAR_DEFS: readonly DiscoveryPillarDef[] = [
     description:
       "Bussi-, trammi- ja rongisõlmed, ümberistumisrikkus ja tipptunni hilinemised.",
     layers: [
+      "transitconn",
       "transit",
       "gtfsstops",
       "busmesh",
