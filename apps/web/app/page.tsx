@@ -55,29 +55,37 @@ import {
 const TALLINN_CENTER: [number, number] = [24.7536, 59.437];
 const TALLINN_ZOOM = 11.4;
 const TALLINN_DATA_BBOX: BBoxLike = {
-  minlon: 24.54,
-  minlat: 59.33,
-  maxlon: 24.96,
-  maxlat: 59.54,
+  minlon: 24.3,
+  minlat: 59.25,
+  maxlon: 25.15,
+  maxlat: 59.62,
 };
-const DISCOVERY_MAX_COLS = 320;
+const DISCOVERY_MAX_COLS = 240;
+const ABSOLUTE_DISCOVERY_SCALE: ViewportScale = {
+  min: 35,
+  max: 78,
+  spreadLow: 10,
+  spreadHigh: 32,
+};
 
-function bboxContains(outer: BBoxLike, inner: BBoxLike): boolean {
-  return (
-    inner.minlon >= outer.minlon &&
-    inner.maxlon <= outer.maxlon &&
-    inner.minlat >= outer.minlat &&
-    inner.maxlat <= outer.maxlat
-  );
-}
-
-function bboxEqual(a: BBoxLike, b: BBoxLike): boolean {
-  return (
-    a.minlon === b.minlon &&
-    a.minlat === b.minlat &&
-    a.maxlon === b.maxlon &&
-    a.maxlat === b.maxlat
-  );
+function shouldRefetchBbox(fetched: BBoxLike, nextView: BBoxLike): boolean {
+  const cx = (nextView.minlon + nextView.maxlon) / 2;
+  const cy = (nextView.minlat + nextView.maxlat) / 2;
+  if (
+    cx < fetched.minlon ||
+    cx > fetched.maxlon ||
+    cy < fetched.minlat ||
+    cy > fetched.maxlat
+  ) {
+    return true;
+  }
+  const fetchedArea =
+    Math.max(0, fetched.maxlon - fetched.minlon) *
+    Math.max(0, fetched.maxlat - fetched.minlat);
+  const viewArea =
+    Math.max(0, nextView.maxlon - nextView.minlon) *
+    Math.max(0, nextView.maxlat - nextView.minlat);
+  return fetchedArea > 0 && viewArea > fetchedArea * 2.5;
 }
 
 function viewportScaleForSubBbox(
@@ -642,12 +650,9 @@ export default function TallinnDiscoveryPage() {
     });
   }, [built, grid, deferred, mask]);
 
-  // Locked scale stays referentially stable across pans/zooms inside fetchedBbox
-  // so zooming in never shifts green->amber/red or triggers WebGL texture rebuilds.
-  const lockedScaleValue = useMemo(
-    () => (discovery ? viewportScaleFor(discovery.field, mask) : null),
-    [discovery, mask],
-  );
+  // Absolute calibrated scale stays constant across pans/zooms so a 74-point spot
+  // keeps the exact same green at Estonia, Tallinn, and street zoom with zero
+  // WebGL texture rebuilds. Unchecked switches to local viewport recalibration.
   const unlockedScaleValue = useMemo(
     () =>
       !discovery || lockedScale
@@ -655,7 +660,7 @@ export default function TallinnDiscoveryPage() {
         : viewportScaleForSubBbox(discovery.field, view, mask),
     [discovery, mask, lockedScale, view],
   );
-  const scale = lockedScale ? lockedScaleValue : unlockedScaleValue;
+  const scale = lockedScale ? ABSOLUTE_DISCOVERY_SCALE : unlockedScaleValue;
   scaleRef.current = scale;
 
   // Push updated RGBA heatmap field to ValueHeatLayer.
@@ -732,7 +737,7 @@ export default function TallinnDiscoveryPage() {
             maxlat: vb.getNorth(),
           };
           setView(nextView);
-          if (!bboxContains(fetchedBboxRef.current, nextView)) {
+          if (shouldRefetchBbox(fetchedBboxRef.current, nextView)) {
             fetchedBboxRef.current = nextView;
             setFetchedBbox(nextView);
           }
@@ -745,7 +750,7 @@ export default function TallinnDiscoveryPage() {
           layer.setField(
             aggregateToRgba(
               d.field,
-              scaleRef.current ?? viewportScaleFor(d.field, m),
+              scaleRef.current ?? ABSOLUTE_DISCOVERY_SCALE,
               m,
             ),
             d.field.cols,
@@ -768,15 +773,9 @@ export default function TallinnDiscoveryPage() {
           };
           setView(nextView);
           const currentFetched = fetchedBboxRef.current;
-          if (!bboxContains(currentFetched, nextView)) {
+          if (shouldRefetchBbox(currentFetched, nextView)) {
             fetchedBboxRef.current = nextView;
             setFetchedBbox(nextView);
-          } else if (
-            !bboxEqual(currentFetched, TALLINN_DATA_BBOX) &&
-            bboxContains(TALLINN_DATA_BBOX, nextView)
-          ) {
-            fetchedBboxRef.current = TALLINN_DATA_BBOX;
-            setFetchedBbox(TALLINN_DATA_BBOX);
           }
           try {
             const c = mapObj.getCenter();
@@ -1385,7 +1384,7 @@ export default function TallinnDiscoveryPage() {
                 style={{ marginTop: 2 }}
               />
               <span>
-                <strong>Fikseeritud vaateskaala</strong>
+                <strong>Absoluutne värviskaala (35–78)</strong>
                 <span
                   style={{
                     display: "block",
