@@ -234,12 +234,38 @@ describe("park area features", () => {
   it("sums areas inside ~20 m cells", () => {
     const pts = parksAreas(
       [
-        { lat: 59.44, lon: 24.75, tags: { leisure: "playground" } },
-        { lat: 59.44, lon: 24.75, tags: { leisure: "garden" } },
+        { lat: 59.44, lon: 24.75, tags: { leisure: "park" } },
+        { lat: 59.44, lon: 24.75, tags: { leisure: "garden", access: "public" } },
       ],
       [],
     );
-    expect(pts).toEqual([{ lat: 59.44, lon: 24.75, tags: { leisure: "playground" }, a: 0.25 }]);
+    expect(pts).toEqual([{ lat: 59.44, lon: 24.75, tags: { leisure: "park" }, a: 2.15 }]);
+  });
+
+  it("excludes private gardens and playgrounds from parks while keeping real parks and public/large gardens", async () => {
+    const dir = await fixtureDir(
+      [
+        { lat: 59.44, lon: 24.75, tags: { leisure: "garden" } },
+        { lat: 59.441, lon: 24.751, tags: { leisure: "playground" } },
+        { lat: 59.442, lon: 24.752, tags: { leisure: "park" } },
+        { lat: 59.443, lon: 24.753, tags: { leisure: "garden", access: "public" } },
+        { lat: 59.444, lon: 24.754, tags: { leisure: "garden", garden_type: "botanical" } },
+        { lat: 59.445, lon: 24.755, tags: { leisure: "garden" }, a: 0.75 },
+      ],
+      "parks",
+    );
+    const bbox = { minlon: 24.5, minlat: 59.35, maxlon: 24.9, maxlat: 59.5 };
+    try {
+      const pts = await loadSnapshotPoints("parks", bbox, dir);
+      expect(pts).toEqual([
+        { lat: 59.442, lon: 24.752, tags: { leisure: "park" }, a: 2 },
+        { lat: 59.443, lon: 24.753, tags: { leisure: "garden", access: "public" }, a: 0.15 },
+        { lat: 59.444, lon: 24.754, tags: { leisure: "garden", garden_type: "botanical" }, a: 0.15 },
+        { lat: 59.445, lon: 24.755, tags: { leisure: "garden" }, a: 0.75 },
+      ]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it("serves areas end to end for parks, departures for transit", async () => {
@@ -273,7 +299,6 @@ describe("park area features", () => {
     const bbox = { minlon: 24.5, minlat: 59.35, maxlon: 24.9, maxlat: 59.5 };
     try {
       expect(await loadSnapshotPoints("parks", bbox, dir)).toEqual([
-        { lat: 59.44, lon: 24.75, tags: { leisure: "playground" }, a: 0.1 },
         { lat: 59.45, lon: 24.76, tags: { leisure: "park" }, a: 2 },
       ]);
       expect(await loadSnapshotPoints("transit", bbox, tdir)).toEqual([
@@ -285,6 +310,30 @@ describe("park area features", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
       await rm(tdir, { recursive: true, force: true });
+    }
+  });
+
+  it("deduplicates unmatched OSM transit nodes in the same ~30 m cell", async () => {
+    const dir = await fixtureDir(
+      [
+        // Three overlapping tags (platform + stop_position + bus_stop) within ~10 m:
+        { lat: 59.46, lon: 24.78, tags: { highway: "bus_stop" } },
+        { lat: 59.46002, lon: 24.78004, tags: { public_transport: "platform" } },
+        { lat: 59.46005, lon: 24.78008, tags: { public_transport: "stop_position" } },
+        // Distinct stop ~100 m away: must be kept.
+        { lat: 59.461, lon: 24.78, tags: { highway: "bus_stop" } },
+      ],
+      "transit",
+    );
+    const bbox = { minlon: 24.5, minlat: 59.35, maxlon: 24.9, maxlat: 59.5 };
+    try {
+      const pts = await loadSnapshotPoints("transit", bbox, dir);
+      expect(pts).toEqual([
+        { lat: 59.46, lon: 24.78, tags: { highway: "bus_stop" }, t: 100 },
+        { lat: 59.461, lon: 24.78, tags: { highway: "bus_stop" }, t: 100 },
+      ]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
     }
   });
 

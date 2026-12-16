@@ -9,6 +9,7 @@ import {
   DISCOVERY_PILLAR_DEFS,
   DISCOVERY_PRESETS,
   HAZARD_FLOOR_LAYERS,
+  INVERTED_DISCOVERY_LAYERS,
   REGRET_WATCH,
   combineDiscoveryPillars,
   inspectDiscoveryCell,
@@ -133,7 +134,7 @@ describe("combineDiscoveryPillars", () => {
       "poi_post",
       "libraries",
     ];
-    const twoGreenLayers: LayerId[] = ["parks", "forest"];
+    const twoGreenLayers: LayerId[] = ["parks", "tervise"];
 
     const built: BuiltRaster[] = [
       ...tenEssentialLayers.map((id) => makeRaster(id, 2, 1, [100, 100])),
@@ -305,7 +306,7 @@ describe("inspectDiscoveryCell", () => {
       makeRaster("parks", 4, 1, [40, 60, 90, 100]),
       makeRaster("noise", 4, 1, [80, 60, 20, 100]),
       makeRaster("seveso", 4, 1, [90, 90, 10, 100]),
-      makeRaster("ehitus", 4, 1, [85, 85, 30, 100]),
+      makeRaster("ehitus", 4, 1, [15, 15, 70, 0]),
       makeRaster("transit", 4, 1, [50, 70, 88, 100]),
     ];
 
@@ -459,5 +460,50 @@ describe("inspectDiscoveryCell", () => {
     expect(inspNoFloor).not.toBeNull();
     expect(inspNoFloor!.hazardPenalty).toBeNull();
     expect(inspNoFloor!.score).toBeCloseTo(74, 5);
+  });
+
+  it("inverts INVERTED_DISCOVERY_LAYERS (ehitus) consistently in combineDiscoveryPillars and inspectDiscoveryCell", () => {
+    expect(INVERTED_DISCOVERY_LAYERS.has("ehitus")).toBe(true);
+
+    const grid = makeGrid(2, 1);
+    // Cell 0 (lon 24.6): heavy active construction -> raw ehitus = 85 -> inverted goodness = 15
+    // Cell 1 (lon 24.9): calm area -> raw ehitus = 10 -> inverted goodness = 90
+    const built: BuiltRaster[] = [makeRaster("ehitus", 2, 1, [85, 10])];
+    const weights = { ...zeroWeights(), family: 1 };
+
+    const result = combineDiscoveryPillars(built, grid, weights, {
+      pearlSynergy: 0,
+      hazardFloor: false,
+    });
+
+    expect(result.pillarMeans.family[0]).toBeCloseTo(15, 6);
+    expect(result.pillarMeans.family[1]).toBeCloseTo(90, 6);
+    expect(result.pillarMedians.family).toBeCloseTo(52.5, 6);
+    expect(result.field.mean[0]).toBeCloseTo(15, 6);
+    expect(result.field.mean[1]).toBeCloseTo(90, 6);
+
+    const titles: Record<string, string> = { ehitus: "Ehitusload" };
+
+    // Heavy construction cell: weakness + regret flag at inverted score 15, no strength
+    const heavy = inspectDiscoveryCell(result, built, titles, 24.6, 59.425);
+    expect(heavy).not.toBeNull();
+    expect(heavy!.pillars.find((p) => p.id === "family")?.score).toBe(15);
+    expect(heavy!.topStrengths).toEqual([]);
+    expect(heavy!.topWeaknesses).toEqual([{ id: "ehitus", title: "Ehitusload", score: 15 }]);
+    expect(heavy!.regretFlags).toEqual([
+      {
+        id: "ehitus",
+        warning: "Aktiivne ehitustegevus ja arendussurve",
+        score: 15,
+      },
+    ]);
+
+    // Calm cell: strength at inverted score 90, no weakness, no regret flag
+    const calm = inspectDiscoveryCell(result, built, titles, 24.9, 59.425);
+    expect(calm).not.toBeNull();
+    expect(calm!.pillars.find((p) => p.id === "family")?.score).toBe(90);
+    expect(calm!.topStrengths).toEqual([{ id: "ehitus", title: "Ehitusload", score: 90 }]);
+    expect(calm!.topWeaknesses).toEqual([]);
+    expect(calm!.regretFlags).toEqual([]);
   });
 });

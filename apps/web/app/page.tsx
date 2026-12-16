@@ -216,6 +216,10 @@ const POLYGON_AREA_LAYER_IDS = new Set<LayerId>([
   "shed-15-peak",
 ]);
 
+// `parks` uses the server-side private-garden-filtered points endpoint rather
+// than the stale pre-fix offline walk raster.
+const POINTS_FIRST_LAYERS = new Set<LayerId>(["parks"]);
+
 function noiseBandScore(leg: unknown, bandDb: number): number {
   const eff = leg === "Lnight" ? bandDb + 5 : bandDb;
   if (eff >= 70) return 5;
@@ -318,7 +322,9 @@ async function fetchPolygonAreaFeed(
         ? { inside: 10, outside: 100, combine: "min" }
         : id === "floodzone"
           ? { inside: 15, outside: 100, combine: "min" }
-          : { inside: 90, outside: 25, combine: "max" };
+          : id === "forest"
+            ? { inside: 20, outside: 95, combine: "min" }
+            : { inside: 90, outside: 25, combine: "max" };
 
     for (const item of rawAreas) {
       if (!item || typeof item !== "object") continue;
@@ -555,39 +561,53 @@ export default function TallinnDiscoveryPage() {
       if (POLYGON_AREA_LAYER_IDS.has(l.id)) {
         return fetchPolygonAreaFeed(l.id, l.title, fetchGrid, fresh);
       }
-      try {
-        const res = await fetchLayerPoints(l.id, fetchedBbox);
-        if (!fresh()) return null;
-        if (isUsableProvenance(res.provenance) && res.points.length > 0) {
-          return { id: l.id, title: l.title, points: res.points };
-        }
-      } catch {
-        if (!fresh()) return null;
-      }
-      try {
-        const q = new URLSearchParams({
-          minlon: String(fetchGrid.bbox.minlon),
-          minlat: String(fetchGrid.bbox.minlat),
-          maxlon: String(fetchGrid.bbox.maxlon),
-          maxlat: String(fetchGrid.bbox.maxlat),
-          cols: String(fetchGrid.cols),
-          rows: String(fetchGrid.rows),
-        });
-        const winRes = await fetch(
-          `/api/layers/${encodeURIComponent(l.id)}/window?${q}`,
-        );
-        if (!fresh()) return null;
-        if (winRes.ok) {
-          const doc = cleanRaster(await winRes.json());
-          const raster = doc ? standardFromWalkRaster(doc) : null;
-          if (raster && raster.bytes.some((b) => b !== STANDARD_UNKNOWN)) {
-            return { id: l.id, title: l.title, raster };
+      const tryWindow = async (): Promise<LayerFeed | null> => {
+        try {
+          const q = new URLSearchParams({
+            minlon: String(fetchGrid.bbox.minlon),
+            minlat: String(fetchGrid.bbox.minlat),
+            maxlon: String(fetchGrid.bbox.maxlon),
+            maxlat: String(fetchGrid.bbox.maxlat),
+            cols: String(fetchGrid.cols),
+            rows: String(fetchGrid.rows),
+          });
+          const winRes = await fetch(
+            `/api/layers/${encodeURIComponent(l.id)}/window?${q}`,
+          );
+          if (!fresh()) return null;
+          if (winRes.ok) {
+            const doc = cleanRaster(await winRes.json());
+            const raster = doc ? standardFromWalkRaster(doc) : null;
+            if (raster && raster.bytes.some((b) => b !== STANDARD_UNKNOWN)) {
+              return { id: l.id, title: l.title, raster };
+            }
           }
+        } catch {
+          if (!fresh()) return null;
         }
-      } catch {
-        if (!fresh()) return null;
+        return null;
+      };
+      const tryPoints = async (): Promise<LayerFeed | null> => {
+        try {
+          const res = await fetchLayerPoints(l.id, fetchedBbox);
+          if (!fresh()) return null;
+          if (isUsableProvenance(res.provenance) && res.points.length > 0) {
+            return { id: l.id, title: l.title, points: res.points };
+          }
+        } catch {
+          if (!fresh()) return null;
+        }
+        return null;
+      };
+
+      if (POINTS_FIRST_LAYERS.has(l.id)) {
+        const pts = await tryPoints();
+        if (pts || !fresh()) return pts;
+        return tryWindow();
       }
-      return null;
+      const win = await tryWindow();
+      if (win || !fresh()) return win;
+      return tryPoints();
     };
 
     const worker = async () => {

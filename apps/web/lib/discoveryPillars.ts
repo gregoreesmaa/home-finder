@@ -75,16 +75,8 @@ export const DISCOVERY_PILLAR_DEFS: readonly DiscoveryPillarDef[] = [
     id: "green",
     label: "Rohelus, rajad ja vesi",
     shortLabel: "Rohelus",
-    description:
-      "Pargid, terviserajad, mets, rannajoon, privaatsed rajad ja välispordiväljakud.",
-    layers: [
-      "parks",
-      "tervise",
-      "shoredist",
-      "forest",
-      "trailprivacy",
-      "sport_field",
-    ],
+    description: "Pargid, terviserajad ja välispordiväljakud.",
+    layers: ["parks", "tervise", "sport_field"],
     defaultWeight: 1.0,
   },
   {
@@ -92,15 +84,8 @@ export const DISCOVERY_PILLAR_DEFS: readonly DiscoveryPillarDef[] = [
     label: "Vaikus, õhk ja unekvaliteet",
     shortLabel: "Vaikus ja õhk",
     description:
-      "Madal liiklusmüra, tööstus- ja lõhnaallikatest eemalolek ning öine rahu.",
-    layers: [
-      "noise",
-      "commbleed",
-      "industprox",
-      "odorsrc",
-      "darkness",
-      "carfriction",
-    ],
+      "Madal liiklusmüra, rahulikud rajad, lõhnaallikatest eemalolek ja väike autohõõre.",
+    layers: ["noise", "commbleed", "odorsrc", "carfriction", "trailprivacy"],
     defaultWeight: 1.0,
   },
   {
@@ -116,7 +101,6 @@ export const DISCOVERY_PILLAR_DEFS: readonly DiscoveryPillarDef[] = [
       "windtunnel",
       "heritage",
       "drainage",
-      "vernalpool",
       "fishbowl",
     ],
     defaultWeight: 0.85,
@@ -126,15 +110,15 @@ export const DISCOVERY_PILLAR_DEFS: readonly DiscoveryPillarDef[] = [
     label: "Pere, turvalisus ja stabiilsus",
     shortLabel: "Pere ja turvalisus",
     description:
-      "Koolid, lasteaiad, mänguväljakud, liiklusohutus, vähene lühiajaline üür ja ehitusrahu.",
+      "Koolid, lasteaiad, mänguväljakud, liiklusohutus, tänavavalgustus, vähene lühiajaline üür ja ehitusrahu.",
     layers: [
       "schools",
       "ehis_school",
       "ehis_kindergarten",
       "manguvaljakud",
-      "safety",
       "roadsafety",
       "accblack",
+      "darkness",
       "strsat",
       "ehitus",
     ],
@@ -165,14 +149,22 @@ export const DISCOVERY_PILLAR_BY_ID: Record<DiscoveryPillarId, DiscoveryPillarDe
   ) as Record<DiscoveryPillarId, DiscoveryPillarDef>;
 
 /**
+ * Layers whose raw raster values increase with undesirability (e.g. `ehitus`
+ * measures active construction density: higher raw = more construction) and
+ * must be inverted (`100 - b`) into goodness space before scoring or inspection.
+ */
+export const INVERTED_DISCOVERY_LAYERS: ReadonlySet<LayerId> = new Set([
+  "ehitus",
+]);
+
+/**
  * Objective baseline hazard layers that dampen a cell's final score whenever
  * any known hazard score drops below 35, regardless of personal weights.
  */
 export const HAZARD_FLOOR_LAYERS: readonly LayerId[] = [
+  "noise",
   "seveso",
   "floodzone",
-  "noise",
-  "industprox",
   "odorsrc",
   "brownsoil",
 ] as const;
@@ -189,15 +181,13 @@ export const REGRET_WATCH: ReadonlyArray<{
   { id: "seveso", warning: "Seveso suurõnnetuse ohuala lähedus", threshold: 45 },
   { id: "floodzone", warning: "Üleujutusriskiga piirkond", threshold: 45 },
   { id: "noise", warning: "Kõrge liiklus- või taustamüra tase", threshold: 40 },
-  { id: "industprox", warning: "Tööstus- või tootmisala vahetu lähedus", threshold: 40 },
   { id: "odorsrc", warning: "Võimalik lõhnahäiringu allikas lähedal", threshold: 40 },
   { id: "brownsoil", warning: "Jääkreostuse või tööstuspinnase risk", threshold: 40 },
   { id: "strsat", warning: "Kõrge lühiajalise üüri (Airbnb) kontsentratsioon", threshold: 40 },
   { id: "ehitus", warning: "Aktiivne ehitustegevus ja arendussurve", threshold: 40 },
-  { id: "parking", warning: "Pingeline parkimisolukord", threshold: 35 },
   { id: "daylight", warning: "Piiratud loomulik päevavalgus / varjutus", threshold: 35 },
   { id: "drainage", warning: "Sademevee äravoolu ja liigniiskuse risk", threshold: 35 },
-  { id: "vernalpool", warning: "Hooajaline pinnase liigniiskus / lompide oht", threshold: 35 },
+  { id: "forest", warning: "Hiljutine lageraie / võrakadu", threshold: 40 },
 ] as const;
 
 /**
@@ -321,6 +311,11 @@ function clamp100(v: number): number {
   return Math.min(100, Math.max(0, v));
 }
 
+function effectiveByte(id: LayerId, b: number): number {
+  if (b === STANDARD_UNKNOWN) return STANDARD_UNKNOWN;
+  return INVERTED_DISCOVERY_LAYERS.has(id) ? clamp100(100 - b) : b;
+}
+
 /**
  * Combine built standard rasters through the 7-pillar hierarchical model with
  * transit hub convergence, essentials diversity, Pearl Synergy, and objective
@@ -358,13 +353,13 @@ export function combineDiscoveryPillars(
   for (const def of DISCOVERY_PILLAR_DEFS) {
     const means = new Float64Array(n).fill(NaN);
     const knownCounts = new Uint8Array(n);
-    const rasters: StandardRaster[] = [];
+    const entries: { id: LayerId; raster: StandardRaster }[] = [];
     for (const id of def.layers) {
       const r = rasterById.get(id);
-      if (r) rasters.push(r);
+      if (r) entries.push({ id, raster: r });
     }
 
-    if (rasters.length > 0) {
+    if (entries.length > 0) {
       const finiteLandValues: number[] = [];
 
       for (let k = 0; k < n; k++) {
@@ -374,8 +369,9 @@ export function combineDiscoveryPillars(
         let hubSum = 0;
         let essentialHits = 0;
 
-        for (let i = 0; i < rasters.length; i++) {
-          const b = rasters[i].bytes[k];
+        for (let i = 0; i < entries.length; i++) {
+          const entry = entries[i];
+          const b = effectiveByte(entry.id, entry.raster.bytes[k]);
           if (b === STANDARD_UNKNOWN) continue;
           sum += b;
           count++;
@@ -433,11 +429,11 @@ export function combineDiscoveryPillars(
     }
   }
 
-  const hazardRasters: StandardRaster[] = [];
+  const hazardEntries: { id: LayerId; raster: StandardRaster }[] = [];
   if (useHazardFloor) {
     for (const id of HAZARD_FLOOR_LAYERS) {
       const r = rasterById.get(id);
-      if (r) hazardRasters.push(r);
+      if (r) hazardEntries.push({ id, raster: r });
     }
   }
 
@@ -485,10 +481,11 @@ export function combineDiscoveryPillars(
       }
 
       // Objective Hazard Floor: dampen severe environmental hazards regardless of weights.
-      if (useHazardFloor && hazardRasters.length > 0) {
+      if (useHazardFloor && hazardEntries.length > 0) {
         let minHazard = Infinity;
-        for (let i = 0; i < hazardRasters.length; i++) {
-          const b = hazardRasters[i].bytes[k];
+        for (let i = 0; i < hazardEntries.length; i++) {
+          const entry = hazardEntries[i];
+          const b = effectiveByte(entry.id, entry.raster.bytes[k]);
           if (b !== STANDARD_UNKNOWN && b < minHazard) {
             minHazard = b;
           }
@@ -551,6 +548,23 @@ function sampleRasterAt(r: StandardRaster, lon: number, lat: number): number | n
   if (ix < 0 || iy < 0 || ix >= r.cols || iy >= r.rows) return null;
   const b = r.bytes[iy * r.cols + ix];
   return b === STANDARD_UNKNOWN ? null : b;
+}
+
+function sampleEffectiveScore(
+  id: LayerId,
+  raster: StandardRaster,
+  field: AggregateField,
+  k: number,
+  lon: number,
+  lat: number,
+): number | null {
+  const raw = conformsToGrid(raster, field)
+    ? raster.bytes[k] === STANDARD_UNKNOWN
+      ? null
+      : raster.bytes[k]
+    : sampleRasterAt(raster, lon, lat);
+  if (raw === null) return null;
+  return effectiveByte(id, raw);
 }
 
 /**
@@ -630,11 +644,7 @@ export function inspectDiscoveryCell(
   const strengthCandidates: { id: LayerId; title: string; score: number }[] = [];
   const weaknessCandidates: { id: LayerId; title: string; score: number }[] = [];
   for (const [id, raster] of rasterById.entries()) {
-    const s = conformsToGrid(raster, result.field)
-      ? raster.bytes[k] === STANDARD_UNKNOWN
-        ? null
-        : raster.bytes[k]
-      : sampleRasterAt(raster, lon, lat);
+    const s = sampleEffectiveScore(id, raster, result.field, k, lon, lat);
     if (s === null) continue;
     if (s >= 60) {
       strengthCandidates.push({
@@ -665,11 +675,7 @@ export function inspectDiscoveryCell(
     for (const id of HAZARD_FLOOR_LAYERS) {
       const raster = rasterById.get(id);
       if (!raster) continue;
-      const s = conformsToGrid(raster, result.field)
-        ? raster.bytes[k] === STANDARD_UNKNOWN
-          ? null
-          : raster.bytes[k]
-        : sampleRasterAt(raster, lon, lat);
+      const s = sampleEffectiveScore(id, raster, result.field, k, lon, lat);
       if (s !== null && s < minHazard) {
         minHazard = s;
         worstHazardId = id;
@@ -693,11 +699,7 @@ export function inspectDiscoveryCell(
   for (const item of REGRET_WATCH) {
     const raster = rasterById.get(item.id);
     if (!raster) continue;
-    const s = conformsToGrid(raster, result.field)
-      ? raster.bytes[k] === STANDARD_UNKNOWN
-        ? null
-        : raster.bytes[k]
-      : sampleRasterAt(raster, lon, lat);
+    const s = sampleEffectiveScore(item.id, raster, result.field, k, lon, lat);
     if (s !== null && s < item.threshold) {
       regretFlags.push({
         id: item.id,

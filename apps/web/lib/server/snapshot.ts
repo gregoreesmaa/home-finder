@@ -335,6 +335,27 @@ export function intersectsCoverage(bbox: BBoxLike): boolean {
 }
 
 /**
+ * Filter out non-park noise from the parks point layer:
+ * - `leisure=playground` (already scored separately in `manguvaljakud`)
+ * - private backyard `leisure=garden` (keep only if `access=public`,
+ *   `garden_type=botanical` / `garden:type=botanical`, or measured area >= 0.5 ha).
+ */
+export function isParkEligible(
+  tags: Record<string, string> | undefined,
+  areaHa?: number,
+): boolean {
+  const leisure = tags?.leisure;
+  if (leisure === "playground") return false;
+  if (leisure === "garden") {
+    if (tags?.access === "public") return true;
+    if (tags?.garden_type === "botanical" || tags?.["garden:type"] === "botanical") return true;
+    if (typeof areaHa === "number" && Number.isFinite(areaHa) && areaHa >= 0.5) return true;
+    return false;
+  }
+  return true;
+}
+
+/**
  * Nominal hectares for green points without a measured polygon (p19
  * judgment call): playgrounds and gardens are pocket green, an unmapped
  * park node stands in for a typical small park.
@@ -1497,8 +1518,10 @@ export function parksAreas(points: LayerPoint[], areas: ParkArea[]): LayerPoint[
     }
   }
   for (const p of points) {
+    if (!isParkEligible(p.tags, p.a)) continue;
     if (insideBigPoly(p.lon, p.lat, areas)) continue;
-    feats.push({ lon: p.lon, lat: p.lat, ...(p.tags ? { tags: p.tags } : null), a: nominalArea(p.tags) });
+    const area = typeof p.a === "number" && Number.isFinite(p.a) && p.a > 0 ? p.a : nominalArea(p.tags);
+    feats.push({ lon: p.lon, lat: p.lat, ...(p.tags ? { tags: p.tags } : null), a: area });
   }
   return dedupeSum(feats);
 }
@@ -2737,13 +2760,37 @@ export async function loadSnapshotPoints(
       throw new SnapshotUnavailable(`${file} is not a point array`);
     }
     all = [];
-    for (const p of parsed) {
-      const clean = toPoint(p);
-      if (clean) all.push(clean);
-    }
     if (layer === "parks") {
+      // Check raw tags before toPoint() strips non-allowlisted keys (access,
+      // garden_type / garden:type) so public and botanical gardens survive.
+      for (const p of parsed) {
+        const clean = toPoint(p);
+        if (!clean) continue;
+        const rawTags =
+          typeof p === "object" &&
+          p !== null &&
+          typeof (p as { tags?: unknown }).tags === "object" &&
+          (p as { tags?: unknown }).tags !== null
+            ? (p as { tags: Record<string, string> }).tags
+            : clean.tags;
+        if (!isParkEligible(rawTags, clean.a)) continue;
+        if (clean.tags?.leisure === "garden" && rawTags) {
+          const extra: Record<string, string> = { ...clean.tags };
+          if (rawTags.access === "public") extra.access = "public";
+          if (rawTags.garden_type === "botanical") extra.garden_type = "botanical";
+          if (rawTags["garden:type"] === "botanical") extra["garden:type"] = "botanical";
+          clean.tags = extra;
+        }
+        all.push(clean);
+      }
       all = await parksAreas(all, await loadParkAreas(dir));
-    } else if (layer === "transit") {
+    } else {
+      for (const p of parsed) {
+        const clean = toPoint(p);
+        if (clean) all.push(clean);
+      }
+    }
+    if (layer === "transit") {
       // Winner-takes-all per GTFS stop: a station complex has many OSM
       // nodes but one departures total — counting it at every node would
       // multiply the same buses (Balti: 7 entries × 40 nodes). The nearest
@@ -2769,13 +2816,24 @@ export async function loadSnapshotPoints(
         const prev = wonBy.get(claim[i]);
         if (prev === undefined || dist[i] < dist[prev]) wonBy.set(claim[i], i);
       }
+      // Deduplicate unmatched OSM transit nodes in the same ~30 m cell so
+      // overlapping platform + stop_position + bus_stop tags do not 2–3×
+      // inflate TRANSIT_DEFAULT_TRIPS.
+      const seenUnmatched = new Set<string>();
+      const deduped: LayerPoint[] = [];
       for (let i = 0; i < all.length; i++) {
+        const p = all[i];
         if (claim[i] < 0 || dist[i] > FREQ_JOIN_KM) {
-          all[i].t = TRANSIT_DEFAULT_TRIPS;
+          const cellKey = `${Math.round(p.lat / 0.00027)}:${Math.round(p.lon / 0.00054)}`;
+          if (seenUnmatched.has(cellKey)) continue;
+          seenUnmatched.add(cellKey);
+          p.t = TRANSIT_DEFAULT_TRIPS;
         } else {
-          all[i].t = wonBy.get(claim[i]) === i ? freq[claim[i]].trips : 0;
+          p.t = wonBy.get(claim[i]) === i ? freq[claim[i]].trips : 0;
         }
+        deduped.push(p);
       }
+      all = deduped;
     }
     allPoints.set(cacheKey, all);
   }

@@ -6,6 +6,7 @@
 import { describe, expect, it } from "vitest";
 import {
   buildStandardRasters,
+  capPointDensity,
   explainAggregateCell,
   rasterizePolygonAreas,
   recombineCached,
@@ -377,5 +378,42 @@ describe("rasterizePolygonAreas", () => {
     // In-bbox polygons must have rasterized.
     expect(r.bytes.includes(20)).toBe(true);
     expect(r.bytes.includes(90)).toBe(true);
+  });
+});
+
+describe("capPointDensity", () => {
+  it("caps 20 clustered points in one 100 m cell to 3 (preferring highest a/trips) while preserving separate cells", () => {
+    // 20 points clustered inside a single ~100 m cell at Tallinn latitude.
+    const clustered = Array.from({ length: 20 }, (_, i) => ({
+      lat: 59.4401 + i * 0.00001,
+      lon: 24.7505 + i * 0.00001,
+      a: i + 1,
+    }));
+    // 2 points in distinct cells ~500 m and ~1 km away.
+    const separate = [
+      { lat: 59.445, lon: 24.75, a: 0.5 },
+      { lat: 59.45, lon: 24.76, a: 0.2 },
+    ];
+    const capped = capPointDensity([...clustered, ...separate], 100, 3);
+    expect(capped).toHaveLength(5);
+    const keptCluster = capped.filter((p) => p.lat < 59.442);
+    expect(keptCluster).toHaveLength(3);
+    expect(keptCluster.map((p) => p.a)).toEqual([20, 19, 18]);
+    // Both points in separate cells are preserved.
+    expect(capped.some((p) => p.lat === 59.445 && p.lon === 24.75)).toBe(true);
+    expect(capped.some((p) => p.lat === 59.45 && p.lon === 24.76)).toBe(true);
+  });
+
+  it("prefers highest .trips when capping clustered transit points", () => {
+    const stops = [
+      { lat: 59.4401, lon: 24.7501, trips: 50 },
+      { lat: 59.44011, lon: 24.75011, trips: 400 },
+      { lat: 59.44012, lon: 24.75012, trips: 120 },
+      { lat: 59.44013, lon: 24.75013, trips: 900 },
+      { lat: 59.44014, lon: 24.75014, trips: 300 },
+    ];
+    const capped = capPointDensity(stops, 100, 3);
+    expect(capped).toHaveLength(3);
+    expect(capped.map((p) => p.trips)).toEqual([900, 400, 300]);
   });
 });

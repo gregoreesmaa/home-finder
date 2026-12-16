@@ -27,9 +27,46 @@ import { bonusSpecFor, radiusKmFor, type BBoxLike, type LayerId } from "./layers
 /** Minimal feed shape the build stage needs (page feeds have more). */
 export interface AggregateFeed {
   id: LayerId;
-  points?: { lon: number; lat: number }[];
+  points?: { lon: number; lat: number; a?: number; t?: number; trips?: number }[];
   /** Optional prebuilt window raster (e.g. from /api/layers/[layer]/window). */
   raster?: StandardRaster;
+}
+
+/**
+ * Cap per-cell point density for additive point kernels (`area`, `sparse`,
+ * `trips`) so OSM hyper-mapping bursts in a single block cannot blow up
+ * Gaussian splat sums. Buckets points into ~`cellMeters` lon/lat cells
+ * (at Tallinn latitude ~59.4°N) and keeps at most `maxPerCell` points per
+ * cell, preferring highest `.a` or `.trips` (or `.t`) when present.
+ */
+export function capPointDensity<
+  T extends { lon: number; lat: number; a?: number; t?: number; trips?: number },
+>(points: T[], cellMeters = 100, maxPerCell = 3): T[] {
+  if (maxPerCell <= 0) return [];
+  if (points.length <= maxPerCell || !(cellMeters > 0)) return points;
+  const dLat = cellMeters / 110574;
+  const dLon = cellMeters / (111320 * Math.cos((59.4 * Math.PI) / 180));
+  const buckets = new Map<string, T[]>();
+  for (const p of points) {
+    const key = `${Math.floor(p.lat / dLat)}:${Math.floor(p.lon / dLon)}`;
+    let list = buckets.get(key);
+    if (!list) {
+      list = [];
+      buckets.set(key, list);
+    }
+    list.push(p);
+  }
+  const out: T[] = [];
+  const scoreOf = (p: T): number => p.a ?? p.trips ?? p.t ?? 0;
+  for (const list of buckets.values()) {
+    if (list.length <= maxPerCell) {
+      for (const p of list) out.push(p);
+    } else {
+      list.sort((x, y) => scoreOf(y) - scoreOf(x));
+      for (let i = 0; i < maxPerCell; i++) out.push(list[i]);
+    }
+  }
+  return out;
 }
 
 /** One built raster paired with its layer, in feed order. */
@@ -256,13 +293,18 @@ export function buildStandardRasters(
       (p) => Number.isFinite(p.lon) && Number.isFinite(p.lat),
     );
     if (valid.length === 0) continue;
+    const spec = bonusSpecFor(f.id);
+    const capped =
+      spec.kind === "area" || spec.kind === "sparse" || spec.kind === "trips"
+        ? capPointDensity(valid, 100, 3)
+        : valid;
     const scored = buildScoredField(
-      valid,
+      capped,
       grid.bbox,
       grid.cols,
       grid.rows,
       radiusKmFor(f.id),
-      bonusSpecFor(f.id),
+      spec,
     );
     out.push({ id: f.id, raster: standardFromScoredField(scored) });
   }
