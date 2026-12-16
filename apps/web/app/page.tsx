@@ -58,13 +58,16 @@ import { SHED_BUDGET_SCORE } from "../lib/layers_p4_tomtom_sheds";
 
 const TALLINN_CENTER: [number, number] = [24.7536, 59.437];
 const TALLINN_ZOOM = 11.4;
+// Covers 100% of Tallinn (Kakumäe, Nõmme, Lasnamäe, Pirita, Viimsi, Paljassaare)
+// at ~60 m/cell (420 cols over ~26 km) so street-level zoom stays crisp with
+// zero refetch or color shift.
 const TALLINN_DATA_BBOX: BBoxLike = {
-  minlon: 24.3,
-  minlat: 59.25,
-  maxlon: 25.15,
-  maxlat: 59.62,
+  minlon: 24.52,
+  minlat: 59.33,
+  maxlon: 24.98,
+  maxlat: 59.54,
 };
-const DISCOVERY_MAX_COLS = 240;
+const DISCOVERY_MAX_COLS = 420;
 const ABSOLUTE_DISCOVERY_SCALE: ViewportScale = {
   min: 35,
   max: 78,
@@ -89,7 +92,7 @@ function shouldRefetchBbox(fetched: BBoxLike, nextView: BBoxLike): boolean {
   const viewArea =
     Math.max(0, nextView.maxlon - nextView.minlon) *
     Math.max(0, nextView.maxlat - nextView.minlat);
-  return fetchedArea > 0 && viewArea > fetchedArea * 2.5;
+  return fetchedArea > 0 && viewArea > fetchedArea * 4.5;
 }
 
 function viewportScaleForSubBbox(
