@@ -363,6 +363,9 @@ describe("inspectDiscoveryCell", () => {
     expect(Number.isNaN(waterInsp!.score)).toBe(true);
     expect(waterInsp!.topStrengths).toEqual([]);
     expect(waterInsp!.regretFlags).toEqual([]);
+    // Water cell: topWeaknesses empty, hazardPenalty null
+    expect(waterInsp!.topWeaknesses).toEqual([]);
+    expect(waterInsp!.hazardPenalty).toBeNull();
     expect(waterInsp!.pillars.every((p) => p.score === null && p.delta === null)).toBe(
       true,
     );
@@ -373,5 +376,88 @@ describe("inspectDiscoveryCell", () => {
     // Land nodata -> null
     const emptyResult = combineDiscoveryPillars([], grid, DEFAULT_PILLAR_WEIGHTS);
     expect(inspectDiscoveryCell(emptyResult, [], titles, 24.7, 59.425)).toBeNull();
+  });
+
+  it("reports bottom 4 topWeaknesses (< 55 sorted ascending) and exact hazardPenalty when hazardFloor fires", () => {
+    const grid = makeGrid(2, 1);
+    // Cell 0 (lon 24.6): 4 active pillars all at 80 (baseMean = 80, pearlSynergy = 0 -> preHazard = 80),
+    //   plus severe seveso = 0 (multiplier = 0.55 -> afterScore = 44, pointsLost = 36)
+    //   and 5 weak layers (< 55): seveso (0), floodzone (14), noise (20), cycling (32), grocery (48),
+    //   plus 1 borderline layer at 55 (excluded from topWeaknesses!).
+    // Cell 1 (lon 24.9): safe cell with no hazards < 35 and no layers < 55 -> hazardPenalty = null, topWeaknesses = []
+    const built: BuiltRaster[] = [
+      makeRaster("transit", 2, 1, [80, 80]),
+      makeRaster("parks", 2, 1, [80, 80]),
+      makeRaster("schools", 2, 1, [80, 80]),
+      makeRaster("walkability", 2, 1, [80, 80]),
+      makeRaster("seveso", 2, 1, [0, 90]),
+      makeRaster("floodzone", 2, 1, [14, 90]),
+      makeRaster("noise", 2, 1, [20, 80]),
+      makeRaster("cycling", 2, 1, [32, 70]),
+      makeRaster("grocery", 2, 1, [48, 70]),
+      makeRaster("daylight", 2, 1, [55, 70]),
+    ];
+
+    const weights = {
+      ...zeroWeights(),
+      transit: 1,
+      green: 1,
+      family: 1,
+      mobility: 1,
+    };
+
+    const titles: Record<string, string> = {
+      seveso: "Seveso ohuala",
+      floodzone: "Üleujutusala",
+      noise: "Liiklusmüra",
+      cycling: "Rattateed",
+      grocery: "Toidupoed",
+      daylight: "Päevavalgus",
+    };
+
+    const withFloor = combineDiscoveryPillars(built, grid, weights, {
+      pearlSynergy: 0,
+      hazardFloor: true,
+    });
+    expect(withFloor.hazardFloor).toBe(true);
+
+    // Cell 0: mobility has walkability (80) & cycling (32) -> pillar mean 56.
+    // Pillars: transit=80, green=80, family=80, mobility=56 -> baseMean = (80+80+80+56)/4 = 74.
+    // With seveso = 0: multiplier = 0.55 -> afterScore = 74 * 0.55 = 40.7 -> pointsLost = round(74 - 40.7) = 33.
+    const insp0 = inspectDiscoveryCell(withFloor, built, titles, 24.6, 59.425);
+    expect(insp0).not.toBeNull();
+    expect(insp0!.score).toBeCloseTo(40.7, 5);
+    expect(insp0!.hazardPenalty).toEqual({
+      layerId: "seveso",
+      title: "Seveso ohuala",
+      score: 0,
+      pointsLost: 33,
+    });
+
+    // Bottom 4 layers strictly < 55, ascending: seveso (0), floodzone (14), noise (20), cycling (32).
+    // grocery (48) is 5th so truncated; daylight (55) is excluded (>= 55).
+    expect(insp0!.topWeaknesses).toEqual([
+      { id: "seveso", title: "Seveso ohuala", score: 0 },
+      { id: "floodzone", title: "Üleujutusala", score: 14 },
+      { id: "noise", title: "Liiklusmüra", score: 20 },
+      { id: "cycling", title: "Rattateed", score: 32 },
+    ]);
+
+    // Safe cell 1: no weaknesses, no hazardPenalty
+    const insp1 = inspectDiscoveryCell(withFloor, built, titles, 24.9, 59.425);
+    expect(insp1).not.toBeNull();
+    expect(insp1!.topWeaknesses).toEqual([]);
+    expect(insp1!.hazardPenalty).toBeNull();
+
+    // When hazardFloor is disabled, hazardPenalty must be null even when seveso = 0
+    const withoutFloor = combineDiscoveryPillars(built, grid, weights, {
+      pearlSynergy: 0,
+      hazardFloor: false,
+    });
+    expect(withoutFloor.hazardFloor).toBe(false);
+    const inspNoFloor = inspectDiscoveryCell(withoutFloor, built, titles, 24.6, 59.425);
+    expect(inspNoFloor).not.toBeNull();
+    expect(inspNoFloor!.hazardPenalty).toBeNull();
+    expect(inspNoFloor!.score).toBeCloseTo(74, 5);
   });
 });

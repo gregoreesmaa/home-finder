@@ -306,6 +306,7 @@ export interface DiscoveryResult {
   pillarMeans: Record<DiscoveryPillarId, Float64Array>;
   pillarMedians: Record<DiscoveryPillarId, number | null>;
   activeLayerCount: number;
+  hazardFloor: boolean;
 }
 
 function medianOf(values: number[]): number | null {
@@ -508,6 +509,7 @@ export function combineDiscoveryPillars(
     pillarMeans,
     pillarMedians,
     activeLayerCount: activeLayerSet.size,
+    hazardFloor: useHazardFloor,
   };
 }
 
@@ -527,6 +529,13 @@ export interface DiscoveryCellInspection {
     delta: number | null;
   }[];
   topStrengths: { id: LayerId; title: string; score: number }[];
+  topWeaknesses: { id: LayerId; title: string; score: number }[];
+  hazardPenalty: {
+    layerId: LayerId;
+    title: string;
+    score: number;
+    pointsLost: number;
+  } | null;
   regretFlags: { id: LayerId; warning: string; score: number }[];
 }
 
@@ -590,6 +599,8 @@ export function inspectDiscoveryCell(
         delta: null,
       })),
       topStrengths: [],
+      topWeaknesses: [],
+      hazardPenalty: null,
       regretFlags: [],
     };
   }
@@ -617,14 +628,23 @@ export function inspectDiscoveryCell(
   }
 
   const strengthCandidates: { id: LayerId; title: string; score: number }[] = [];
+  const weaknessCandidates: { id: LayerId; title: string; score: number }[] = [];
   for (const [id, raster] of rasterById.entries()) {
     const s = conformsToGrid(raster, result.field)
       ? raster.bytes[k] === STANDARD_UNKNOWN
         ? null
         : raster.bytes[k]
       : sampleRasterAt(raster, lon, lat);
-    if (s !== null && s >= 60) {
+    if (s === null) continue;
+    if (s >= 60) {
       strengthCandidates.push({
+        id,
+        title: titles[id] ?? id,
+        score: s,
+      });
+    }
+    if (s < 55) {
+      weaknessCandidates.push({
         id,
         title: titles[id] ?? id,
         score: s,
@@ -634,6 +654,40 @@ export function inspectDiscoveryCell(
   strengthCandidates.sort(
     (a, b) => b.score - a.score || a.id.localeCompare(b.id),
   );
+  weaknessCandidates.sort(
+    (a, b) => a.score - b.score || a.id.localeCompare(b.id),
+  );
+
+  let hazardPenalty: DiscoveryCellInspection["hazardPenalty"] = null;
+  if (result.hazardFloor) {
+    let minHazard = Infinity;
+    let worstHazardId: LayerId | null = null;
+    for (const id of HAZARD_FLOOR_LAYERS) {
+      const raster = rasterById.get(id);
+      if (!raster) continue;
+      const s = conformsToGrid(raster, result.field)
+        ? raster.bytes[k] === STANDARD_UNKNOWN
+          ? null
+          : raster.bytes[k]
+        : sampleRasterAt(raster, lon, lat);
+      if (s !== null && s < minHazard) {
+        minHazard = s;
+        worstHazardId = id;
+      }
+    }
+    if (worstHazardId !== null && minHazard < 35) {
+      const multiplier = 0.55 + 0.45 * (minHazard / 35);
+      const afterScore = mean[k];
+      const preHazardScore = afterScore / multiplier;
+      const pointsLost = Math.round(preHazardScore - afterScore);
+      hazardPenalty = {
+        layerId: worstHazardId,
+        title: titles[worstHazardId] ?? worstHazardId,
+        score: minHazard,
+        pointsLost,
+      };
+    }
+  }
 
   const regretFlags: { id: LayerId; warning: string; score: number }[] = [];
   for (const item of REGRET_WATCH) {
@@ -663,6 +717,8 @@ export function inspectDiscoveryCell(
     water: false,
     pillars,
     topStrengths: strengthCandidates.slice(0, 5),
+    topWeaknesses: weaknessCandidates.slice(0, 4),
+    hazardPenalty,
     regretFlags,
   };
 }

@@ -35,6 +35,8 @@ import {
   aggregateGridFor,
   aggregateToRgba,
   viewportScaleFor,
+  type AggregateField,
+  type ViewportScale,
 } from "../lib/aggregateRaster";
 import { waterMaskFor } from "../lib/waterMask";
 import {
@@ -52,12 +54,80 @@ import {
 
 const TALLINN_CENTER: [number, number] = [24.7536, 59.437];
 const TALLINN_ZOOM = 11.4;
-const TALLINN_BBOX: BBoxLike = {
-  minlon: 24.55,
-  minlat: 59.35,
+const TALLINN_DATA_BBOX: BBoxLike = {
+  minlon: 24.54,
+  minlat: 59.33,
   maxlon: 24.96,
-  maxlat: 59.51,
+  maxlat: 59.54,
 };
+const DISCOVERY_MAX_COLS = 320;
+
+function bboxContains(outer: BBoxLike, inner: BBoxLike): boolean {
+  return (
+    inner.minlon >= outer.minlon &&
+    inner.maxlon <= outer.maxlon &&
+    inner.minlat >= outer.minlat &&
+    inner.maxlat <= outer.maxlat
+  );
+}
+
+function bboxEqual(a: BBoxLike, b: BBoxLike): boolean {
+  return (
+    a.minlon === b.minlon &&
+    a.minlat === b.minlat &&
+    a.maxlon === b.maxlon &&
+    a.maxlat === b.maxlat
+  );
+}
+
+function viewportScaleForSubBbox(
+  field: AggregateField,
+  sub: BBoxLike,
+  water?: Uint8Array | null,
+): ViewportScale | null {
+  const { cols, rows, bbox, mean, spread } = field;
+  if (cols <= 0 || rows <= 0) return null;
+  const spanLon = bbox.maxlon - bbox.minlon;
+  const spanLat = bbox.maxlat - bbox.minlat;
+  if (!(spanLon > 0) || !(spanLat > 0)) return viewportScaleFor(field, water);
+
+  const x0 = Math.max(
+    0,
+    Math.floor(((sub.minlon - bbox.minlon) / spanLon) * (cols - 1)),
+  );
+  const x1 = Math.min(
+    cols - 1,
+    Math.ceil(((sub.maxlon - bbox.minlon) / spanLon) * (cols - 1)),
+  );
+  const y0 = Math.max(
+    0,
+    Math.floor(((sub.minlat - bbox.minlat) / spanLat) * (rows - 1)),
+  );
+  const y1 = Math.min(
+    rows - 1,
+    Math.ceil(((sub.maxlat - bbox.minlat) / spanLat) * (rows - 1)),
+  );
+  if (x0 > x1 || y0 > y1) return viewportScaleFor(field, water);
+
+  const subMeans: number[] = [];
+  const subSpreads: number[] = [];
+  for (let iy = y0; iy <= y1; iy++) {
+    const rowOff = iy * cols;
+    for (let ix = x0; ix <= x1; ix++) {
+      const k = rowOff + ix;
+      if (water && water[k] === 1) continue;
+      const m = mean[k];
+      if (!Number.isFinite(m)) continue;
+      subMeans.push(m);
+      subSpreads.push(spread[k]);
+    }
+  }
+  if (subMeans.length === 0) return viewportScaleFor(field, water);
+  return viewportScaleFor({
+    mean: Float64Array.from(subMeans),
+    spread: Float64Array.from(subSpreads),
+  });
+}
 
 const MAX_FETCH_CONCURRENCY = 12;
 const STORE_KEY = "hf-discovery-v1";
@@ -96,6 +166,7 @@ interface StoredDiscovery {
   weights: Record<DiscoveryPillarId, number>;
   pearlSynergy: number;
   hazardFloor: boolean;
+  lockedScale: boolean;
   activePreset: string | null;
   prevWeights: Partial<Record<DiscoveryPillarId, number>>;
 }
@@ -303,6 +374,9 @@ function loadStored(): StoredDiscovery | null {
     const hazardFloor =
       typeof body.hazardFloor === "boolean" ? body.hazardFloor : true;
 
+    const lockedScale =
+      typeof body.lockedScale === "boolean" ? body.lockedScale : true;
+
     const activePreset =
       typeof body.activePreset === "string" || body.activePreset === null
         ? body.activePreset
@@ -319,7 +393,14 @@ function loadStored(): StoredDiscovery | null {
       }
     }
 
-    return { weights, pearlSynergy, hazardFloor, activePreset, prevWeights };
+    return {
+      weights,
+      pearlSynergy,
+      hazardFloor,
+      lockedScale,
+      activePreset,
+      prevWeights,
+    };
   } catch {
     return null;
   }
@@ -351,7 +432,8 @@ function formatWeight(w: number): string {
 
 export default function TallinnDiscoveryPage() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [view, setView] = useState<BBoxLike>(TALLINN_BBOX);
+  const [fetchedBbox, setFetchedBbox] = useState<BBoxLike>(TALLINN_DATA_BBOX);
+  const [view, setView] = useState<BBoxLike>(TALLINN_DATA_BBOX);
   const [feeds, setFeeds] = useState<LayerFeed[]>([]);
   const [loadedCount, setLoadedCount] = useState(0);
   const [totalCount, setTotalCount] = useState(DISCOVERY_LAYER_IDS.length);
@@ -362,6 +444,7 @@ export default function TallinnDiscoveryPage() {
   });
   const [pearlSynergy, setPearlSynergy] = useState(0.5);
   const [hazardFloor, setHazardFloor] = useState(true);
+  const [lockedScale, setLockedScale] = useState(true);
   const [activePreset, setActivePreset] = useState<string | null>("balanced");
 
   const [selectedSpot, setSelectedSpot] = useState<DiscoveryCellInspection | null>(
@@ -373,6 +456,7 @@ export default function TallinnDiscoveryPage() {
   const hydratedRef = useRef(false);
   const requestRef = useRef(0);
   const pinSeqRef = useRef(1);
+  const fetchedBboxRef = useRef<BBoxLike>(TALLINN_DATA_BBOX);
 
   const mapDiv = useRef<HTMLDivElement>(null);
   const mapRef = useRef<import("maplibre-gl").Map | null>(null);
@@ -380,6 +464,7 @@ export default function TallinnDiscoveryPage() {
   const layerRef = useRef<ValueHeatLayer | null>(null);
 
   const discoveryRef = useRef<DiscoveryResult | null>(null);
+  const scaleRef = useRef<ViewportScale | null>(null);
   const maskRef = useRef<Uint8Array | null>(null);
   const builtRef = useRef<BuiltRaster[]>([]);
   const titlesRef = useRef<Record<string, string>>({});
@@ -391,6 +476,7 @@ export default function TallinnDiscoveryPage() {
       setWeights(stored.weights);
       setPearlSynergy(stored.pearlSynergy);
       setHazardFloor(stored.hazardFloor);
+      setLockedScale(stored.lockedScale);
       setActivePreset(stored.activePreset);
       prevWeightsRef.current = stored.prevWeights;
     }
@@ -412,6 +498,7 @@ export default function TallinnDiscoveryPage() {
           weights,
           pearlSynergy,
           hazardFloor,
+          lockedScale,
           activePreset,
           prevWeights: prevWeightsRef.current,
         }),
@@ -419,7 +506,7 @@ export default function TallinnDiscoveryPage() {
     } catch {
       // Best-effort persistence (private mode / storage quota).
     }
-  }, [weights, pearlSynergy, hazardFloor, activePreset]);
+  }, [weights, pearlSynergy, hazardFloor, lockedScale, activePreset]);
 
   // Resize MapLibre smoothly when sidebar toggles.
   useEffect(() => {
@@ -445,7 +532,7 @@ export default function TallinnDiscoveryPage() {
       }
     });
 
-    const fetchGrid = aggregateGridFor(view);
+    const fetchGrid = aggregateGridFor(fetchedBbox, DISCOVERY_MAX_COLS);
     setTotalCount(eligible.length);
     setLoadedCount(0);
     setBuilding(true);
@@ -461,7 +548,7 @@ export default function TallinnDiscoveryPage() {
         return fetchPolygonAreaFeed(l.id, l.title, fetchGrid, fresh);
       }
       try {
-        const res = await fetchLayerPoints(l.id, view);
+        const res = await fetchLayerPoints(l.id, fetchedBbox);
         if (!fresh()) return null;
         if (isUsableProvenance(res.provenance) && res.points.length > 0) {
           return { id: l.id, title: l.title, points: res.points };
@@ -523,10 +610,13 @@ export default function TallinnDiscoveryPage() {
     return () => {
       cancelled = true;
     };
-  }, [view]);
+  }, [fetchedBbox]);
 
   // Memoize standard raster builds on [feeds, grid] only.
-  const grid = useMemo(() => aggregateGridFor(view), [view]);
+  const grid = useMemo(
+    () => aggregateGridFor(fetchedBbox, DISCOVERY_MAX_COLS),
+    [fetchedBbox],
+  );
   const built = useMemo(() => buildStandardRasters(feeds, grid), [feeds, grid]);
   const mask = useMemo(() => waterMaskFor(grid), [grid]);
   const titles = useMemo(() => {
@@ -552,10 +642,21 @@ export default function TallinnDiscoveryPage() {
     });
   }, [built, grid, deferred, mask]);
 
-  const scale = useMemo(
+  // Locked scale stays referentially stable across pans/zooms inside fetchedBbox
+  // so zooming in never shifts green->amber/red or triggers WebGL texture rebuilds.
+  const lockedScaleValue = useMemo(
     () => (discovery ? viewportScaleFor(discovery.field, mask) : null),
     [discovery, mask],
   );
+  const unlockedScaleValue = useMemo(
+    () =>
+      !discovery || lockedScale
+        ? null
+        : viewportScaleForSubBbox(discovery.field, view, mask),
+    [discovery, mask, lockedScale, view],
+  );
+  const scale = lockedScale ? lockedScaleValue : unlockedScaleValue;
+  scaleRef.current = scale;
 
   // Push updated RGBA heatmap field to ValueHeatLayer.
   useEffect(() => {
@@ -624,12 +725,17 @@ export default function TallinnDiscoveryPage() {
 
         if (cam.fromUrl) {
           const vb = mapObj.getBounds();
-          setView({
+          const nextView: BBoxLike = {
             minlon: vb.getWest(),
             minlat: vb.getSouth(),
             maxlon: vb.getEast(),
             maxlat: vb.getNorth(),
-          });
+          };
+          setView(nextView);
+          if (!bboxContains(fetchedBboxRef.current, nextView)) {
+            fetchedBboxRef.current = nextView;
+            setFetchedBbox(nextView);
+          }
         }
 
         const d = discoveryRef.current;
@@ -637,7 +743,11 @@ export default function TallinnDiscoveryPage() {
           const b = d.field.bbox;
           const m = maskRef.current;
           layer.setField(
-            aggregateToRgba(d.field, viewportScaleFor(d.field, m), m),
+            aggregateToRgba(
+              d.field,
+              scaleRef.current ?? viewportScaleFor(d.field, m),
+              m,
+            ),
             d.field.cols,
             d.field.rows,
             [b.minlon, b.minlat, b.maxlon, b.maxlat],
@@ -650,12 +760,24 @@ export default function TallinnDiscoveryPage() {
         timer = setTimeout(() => {
           if (cancelled) return;
           const vb = mapObj.getBounds();
-          setView({
+          const nextView: BBoxLike = {
             minlon: vb.getWest(),
             minlat: vb.getSouth(),
             maxlon: vb.getEast(),
             maxlat: vb.getNorth(),
-          });
+          };
+          setView(nextView);
+          const currentFetched = fetchedBboxRef.current;
+          if (!bboxContains(currentFetched, nextView)) {
+            fetchedBboxRef.current = nextView;
+            setFetchedBbox(nextView);
+          } else if (
+            !bboxEqual(currentFetched, TALLINN_DATA_BBOX) &&
+            bboxContains(TALLINN_DATA_BBOX, nextView)
+          ) {
+            fetchedBboxRef.current = TALLINN_DATA_BBOX;
+            setFetchedBbox(TALLINN_DATA_BBOX);
+          }
           try {
             const c = mapObj.getCenter();
             const z = mapObj.getZoom();
@@ -731,7 +853,13 @@ export default function TallinnDiscoveryPage() {
           return;
         }
 
-        const lines: string[] = [`Skoor ${Math.round(hit.score)}`];
+        const penaltySuffix =
+          hit.hazardPenalty && hit.hazardPenalty.pointsLost > 0
+            ? ` (ohupiir \u2212${hit.hazardPenalty.pointsLost})`
+            : "";
+        const lines: string[] = [
+          `Skoor ${Math.round(hit.score)}${penaltySuffix}`,
+        ];
         if (hit.topStrengths.length > 0) {
           const topTwo = hit.topStrengths
             .slice(0, 2)
@@ -739,8 +867,16 @@ export default function TallinnDiscoveryPage() {
             .join(", ");
           lines.push(`+ ${topTwo}`);
         }
-        if (hit.regretFlags.length > 0) {
-          lines.push(`⚠ ${hit.regretFlags[0].warning}`);
+        if (hit.topWeaknesses.length > 0) {
+          const lowTwo = hit.topWeaknesses
+            .slice(0, 2)
+            .map((w) => `${w.title} (${Math.round(w.score)})`)
+            .join(", ");
+          lines.push(`\u2212 ${lowTwo}`);
+        } else if (hit.hazardPenalty) {
+          lines.push(
+            `\u2212 ${hit.hazardPenalty.title} (${Math.round(hit.hazardPenalty.score)})`,
+          );
         }
         tip.textContent = lines.join("\n");
       });
@@ -829,6 +965,7 @@ export default function TallinnDiscoveryPage() {
     setWeights({ ...DEFAULT_PILLAR_WEIGHTS });
     setPearlSynergy(0.5);
     setHazardFloor(true);
+    setLockedScale(true);
     setActivePreset("balanced");
     prevWeightsRef.current = {};
   }, []);
@@ -1232,6 +1369,36 @@ export default function TallinnDiscoveryPage() {
               </span>
             </label>
 
+            <label
+              style={{
+                display: "flex",
+                alignItems: "flex-start",
+                gap: 8,
+                fontSize: "0.8rem",
+                cursor: "pointer",
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={lockedScale}
+                onChange={(e) => setLockedScale(e.target.checked)}
+                style={{ marginTop: 2 }}
+              />
+              <span>
+                <strong>Fikseeritud vaateskaala</strong>
+                <span
+                  style={{
+                    display: "block",
+                    fontSize: "0.71rem",
+                    color: "#64748b",
+                  }}
+                >
+                  Hoiab värviskaala sisse suumides paigal — roheline jääb
+                  roheliseks.
+                </span>
+              </span>
+            </label>
+
             <button
               type="button"
               onClick={resetAll}
@@ -1506,6 +1673,27 @@ export default function TallinnDiscoveryPage() {
               );
             })()}
 
+            {/* Objective Hazard Floor callout banner */}
+            {activeInspection.hazardPenalty && (
+              <div
+                role="status"
+                style={{
+                  fontSize: "0.75rem",
+                  lineHeight: 1.35,
+                  padding: "7px 9px",
+                  borderRadius: 8,
+                  background: "#fef2f2",
+                  border: "1px solid #fecaca",
+                  color: "#991b1b",
+                  fontWeight: 600,
+                }}
+              >
+                Objektiivne ohupiir: {activeInspection.hazardPenalty.title} (
+                {Math.round(activeInspection.hazardPenalty.score)}/100) vähendas
+                skoori &minus;{activeInspection.hazardPenalty.pointsLost} p
+              </div>
+            )}
+
             {/* 7 pillars with progress bars & delta vs Tallinn median */}
             <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
               <div
@@ -1585,56 +1773,135 @@ export default function TallinnDiscoveryPage() {
               })}
             </div>
 
-            {/* Top 3 strengths */}
-            <div>
-              <div
-                style={{
-                  fontSize: "0.7rem",
-                  fontWeight: 700,
-                  textTransform: "uppercase",
-                  letterSpacing: "0.04em",
-                  color: "#64748b",
-                  marginBottom: 4,
-                }}
-              >
-                Tugevused
-              </div>
-              {activeInspection.topStrengths.length > 0 ? (
-                <ul
+            {/* Weaknesses ("Miks madal / puudused") + Strengths ("Tugevused") */}
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <div>
+                <div
                   style={{
-                    listStyle: "none",
-                    padding: 0,
-                    margin: 0,
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 3,
-                    fontSize: "0.76rem",
+                    fontSize: "0.7rem",
+                    fontWeight: 700,
+                    textTransform: "uppercase",
+                    letterSpacing: "0.04em",
+                    color: "#991b1b",
+                    marginBottom: 4,
                   }}
                 >
-                  {activeInspection.topStrengths.slice(0, 3).map((st) => (
-                    <li
-                      key={st.id}
-                      style={{
-                        display: "flex",
-                        justifyContent: "space-between",
-                        color: "#166534",
-                        background: "#f0fdf4",
-                        padding: "3px 7px",
-                        borderRadius: 6,
-                      }}
-                    >
-                      <span>+ {st.title}</span>
-                      <strong style={{ fontVariantNumeric: "tabular-nums" }}>
-                        {Math.round(st.score)}
-                      </strong>
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <p style={{ fontSize: "0.75rem", color: "#64748b", margin: 0 }}>
-                  Üksikuid esiletõusvaid tugevusi ei leitud.
-                </p>
-              )}
+                  Miks madal / puudused
+                </div>
+                {activeInspection.topWeaknesses.length > 0 ? (
+                  <ul
+                    style={{
+                      listStyle: "none",
+                      padding: 0,
+                      margin: 0,
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 3,
+                      fontSize: "0.76rem",
+                    }}
+                  >
+                    {activeInspection.topWeaknesses.map((wk) => (
+                      <li
+                        key={wk.id}
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          gap: 6,
+                          color: "#991b1b",
+                          background: "#fef2f2",
+                          padding: "3px 7px",
+                          borderRadius: 6,
+                        }}
+                      >
+                        <span>&minus; {wk.title}</span>
+                        <span
+                          style={{
+                            fontVariantNumeric: "tabular-nums",
+                            fontSize: "0.71rem",
+                            fontWeight: 700,
+                            padding: "1px 6px",
+                            borderRadius: 999,
+                            background: "#fee2e2",
+                            color: "#991b1b",
+                            flexShrink: 0,
+                          }}
+                        >
+                          {Math.round(wk.score)}/100
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p style={{ fontSize: "0.75rem", color: "#64748b", margin: 0 }}>
+                    Madalaid kihte (&lt; 55) selles kohas ei leitud.
+                  </p>
+                )}
+              </div>
+
+              <div>
+                <div
+                  style={{
+                    fontSize: "0.7rem",
+                    fontWeight: 700,
+                    textTransform: "uppercase",
+                    letterSpacing: "0.04em",
+                    color: "#166534",
+                    marginBottom: 4,
+                  }}
+                >
+                  Tugevused
+                </div>
+                {activeInspection.topStrengths.length > 0 ? (
+                  <ul
+                    style={{
+                      listStyle: "none",
+                      padding: 0,
+                      margin: 0,
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 3,
+                      fontSize: "0.76rem",
+                    }}
+                  >
+                    {activeInspection.topStrengths.slice(0, 3).map((st) => (
+                      <li
+                        key={st.id}
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          gap: 6,
+                          color: "#166534",
+                          background: "#f0fdf4",
+                          padding: "3px 7px",
+                          borderRadius: 6,
+                        }}
+                      >
+                        <span>+ {st.title}</span>
+                        <span
+                          style={{
+                            fontVariantNumeric: "tabular-nums",
+                            fontSize: "0.71rem",
+                            fontWeight: 700,
+                            padding: "1px 6px",
+                            borderRadius: 999,
+                            background: "#dcfce7",
+                            color: "#166534",
+                            flexShrink: 0,
+                          }}
+                        >
+                          {Math.round(st.score)}/100
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p style={{ fontSize: "0.75rem", color: "#64748b", margin: 0 }}>
+                    Üksikuid esiletõusvaid tugevusi ei leitud.
+                  </p>
+                )}
+              </div>
             </div>
 
             {/* Regret / Hazard Warnings */}
