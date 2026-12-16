@@ -75,6 +75,23 @@ describe("incidents points (#763)", () => {
     expect(incidentPointsForCache(null)).toEqual([]);
     expect(incidentPointsForCache({ incidents: "nope" })).toEqual([]);
   });
+
+  it("does not coerce null, empty string, or false magnitude to 0", () => {
+    const rawBody = {
+      incidents: [
+        { properties: { magnitudeOfDelay: null }, geometry: { coordinates: [[24.71, 59.41]] } },
+        { properties: { magnitudeOfDelay: "" }, geometry: { coordinates: [[24.72, 59.42]] } },
+        { properties: { magnitudeOfDelay: false }, geometry: { coordinates: [[24.73, 59.43]] } },
+        { properties: { magnitudeOfDelay: 0 }, geometry: { coordinates: [[24.74, 59.44]] } },
+      ],
+    };
+    expect(incidentPointsForCache(rawBody)).toEqual([
+      { lon: 24.71, lat: 59.41, magnitude: null },
+      { lon: 24.72, lat: 59.42, magnitude: null },
+      { lon: 24.73, lat: 59.43, magnitude: null },
+      { lon: 24.74, lat: 59.44, magnitude: 0 },
+    ]);
+  });
 });
 
 describe("incidents pole table (#782)", () => {
@@ -119,5 +136,22 @@ describe("incidents pole table (#782)", () => {
     expect(incidentPointsForPoleTable(null)).toEqual([]);
     expect(incidentPointsForPoleTable({ incidents: "nope" })).toEqual([]);
     expect(incidentPointsForPoleTable({})).toEqual([]);
+  });
+
+  it("does not coerce null, empty string, or false magnitude to 0", () => {
+    const rawBody = {
+      incidents: [
+        { incident_id: "n1", magnitude: null, points: [[59.41, 24.71]] },
+        { incident_id: "n2", magnitude: "", points: [[59.42, 24.72]] },
+        { incident_id: "n3", magnitude: false, points: [[59.43, 24.73]] },
+        { incident_id: "n4", magnitude: 0, points: [[59.44, 24.74]] },
+      ],
+    };
+    expect(incidentPointsForPoleTable(rawBody)).toEqual([
+      { lon: 24.71, lat: 59.41, magnitude: null },
+      { lon: 24.72, lat: 59.42, magnitude: null },
+      { lon: 24.73, lat: 59.43, magnitude: null },
+      { lon: 24.74, lat: 59.44, magnitude: 0 },
+    ]);
   });
 });

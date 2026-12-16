@@ -36,10 +36,14 @@ import {
   outageReliabilityFromBody,
   outageSnapshotFromBody,
 } from "../../../../lib/server/outage";
-// SHED-HOOK (#763): shed polygons come from the operator cache
-// (never committed, never live).
+// SHED-HOOK (#763): shed polygons come from the pole live table first,
+// falling back to the operator cache (never committed, never live).
 import { isShedLayerId } from "../../../../lib/layers_p4_tomtom_sheds";
-import { loadShedSnapshot } from "../../../../lib/server/sheds";
+import {
+  SHED_POLE_DATASET,
+  loadShedSnapshot,
+  shedSnapshotFromPoleTable,
+} from "../../../../lib/server/sheds";
 // DATEX-HOOK (#763): DATEX points come from pole live tables
 // (never committed sidecars, never live third-party).
 import {
@@ -68,6 +72,10 @@ import {
 import { isAccBlackLayerId } from "../../../../lib/layers_accblack";
 // ASUMEDIA-HOOK (#495): asumedia serves honestly-empty (never 500/demo).
 import { isAsumediaLayerId } from "../../../../lib/layers_asumedia";
+import { isHarnoLayerId } from "../../../../lib/layers_p4_harno";
+import { isPlanktprLayerId } from "../../../../lib/layers_planktpr";
+import { isPaasteLayerId } from "../../../../lib/layers_paaste";
+import { isSkisLayerId } from "../../../../lib/layers_p4_skis";
 // MAAPARCEL-HOOK (#491): polygons-only branch guard (see below).
 import { isMaaParcelLayerId } from "../../../../lib/layers_maaparcel";
 
@@ -193,6 +201,16 @@ function parseBBox(url: URL): BBoxLike | null {
   return { minlon, minlat, maxlon, maxlat };
 }
 
+/** Expand a view bbox by (dLat, dLon) degrees so radius-based layers keep in-radius stations/centroids. */
+function padBBox(bbox: BBoxLike, dLat: number, dLon: number): BBoxLike {
+  return {
+    minlon: bbox.minlon - dLon,
+    minlat: bbox.minlat - dLat,
+    maxlon: bbox.maxlon + dLon,
+    maxlat: bbox.maxlat + dLat,
+  };
+}
+
 /**
  * GET /api/layers/<parks|transit|schools>?minlon&minlat&maxlon&maxlat
  * -> { points, provenance: snapshot|empty, ageMs }
@@ -264,7 +282,7 @@ export async function GET(
   // snapshot date (see app/layers/page.tsx). An empty view bbox is
   // honestly-empty.
   if (isViirsLayerId(def.id)) {
-    const points = viirsPointsIn(VIIRS_CELLS, bbox);
+    const points = viirsPointsIn(VIIRS_CELLS, padBBox(bbox, 0.04, 0.08));
     return NextResponse.json({
       points,
       provenance: points.length > 0 ? "snapshot" : "empty",
@@ -578,7 +596,7 @@ export async function GET(
     if (!snap) {
       return NextResponse.json({ error: "no fresh outage snapshot data" }, { status: 500 });
     }
-    const points = outagePointsIn(snap, bbox);
+    const points = outagePointsIn(snap, padBBox(bbox, 0.15, 0.30));
     // OUTAGE-RELIABILITY-HOOK (#780): the 28-day window rides along
     // when the pole has built it (pole-first, server-side only; null
     // until the first build — the observed point serves without it).
@@ -600,7 +618,11 @@ export async function GET(
   // empty with null age (never demo polygons — the def carries no
   // fallback points, pinned by test).
   if (isShedLayerId(def.id)) {
-    const snap = await loadShedSnapshot();
+    const pole = await fetchPoleTable(SHED_POLE_DATASET);
+    const poleSnap = pole
+      ? shedSnapshotFromPoleTable(pole.table, pole.builtAtMs, Date.now())
+      : null;
+    const snap = poleSnap ?? (await loadShedSnapshot());
     if (!snap) {
       return NextResponse.json({ points: [], provenance: "empty", ageMs: null });
     }
@@ -641,24 +663,21 @@ export async function GET(
   // missing/corrupt on both reads 500 -> labeled demo. source names
   // which leg served (pole provenance for the compose bar, #782).
   if (isIncidentsLayerId(def.id)) {
+    const now = Date.now();
     const pole = await fetchPoleTable(INCIDENTS_POLE_DATASET);
     const poleFresh =
-      pole && Date.now() - pole.builtAtMs <= INCIDENTS_TTL_S * 1000
-        ? pole
-        : null;
+      pole && now - pole.builtAtMs <= INCIDENTS_TTL_S * 1000 ? pole : null;
     const cached = poleFresh
       ? null
       : await readOpCacheFile(incidentsCacheDir(), INCIDENTS_CACHE_FILE);
-    const table = poleFresh ? poleFresh.table : cached?.table;
-    const builtAtMs = poleFresh
-      ? poleFresh.builtAtMs
-      : (cached?.builtAtMs ?? null);
-    if (!table || builtAtMs === null) {
+    const usePole = Boolean(poleFresh || (!cached && pole));
+    const chosen = poleFresh ?? cached ?? pole;
+    if (!chosen) {
       return NextResponse.json({ error: "no incidents cache data" }, { status: 500 });
     }
-    const ageMs = Date.now() - builtAtMs;
+    const ageMs = now - chosen.builtAtMs;
     const stale = ageMs > INCIDENTS_TTL_S * 1000;
-    const inView = (poleFresh ? incidentPointsForPoleTable : incidentPointsForCache)(table)
+    const inView = (usePole ? incidentPointsForPoleTable : incidentPointsForCache)(chosen.table)
       .filter(
         (p) =>
           p.lon >= bbox.minlon && p.lon <= bbox.maxlon &&
@@ -669,7 +688,7 @@ export async function GET(
       points: inView,
       provenance: stale ? "stale" : inView.length > 0 ? "snapshot" : "empty",
       ageMs,
-      source: poleFresh ? "pole" : "cache",
+      source: usePole ? "pole" : "cache",
     });
   }
   // ACCBLACK-HOOK (#490, reopen #522): projected blackspot points come
@@ -697,7 +716,13 @@ export async function GET(
   // lib/layers_asumedia.ts). Serve honestly-empty: the map renders
   // "no data", never a faked median and never labeled demo. A layer
   // with neither points nor raster would otherwise be a 500 here.
-  if (isAsumediaLayerId(def.id)) {
+  if (
+    isAsumediaLayerId(def.id) ||
+    isHarnoLayerId(def.id) ||
+    isPlanktprLayerId(def.id) ||
+    isPaasteLayerId(def.id) ||
+    isSkisLayerId(def.id)
+  ) {
     return NextResponse.json({ points: [], provenance: "empty", ageMs: null });
   }
   // SPORT-HOOK (#607): sport-slice points come from the snapshot
@@ -752,7 +777,7 @@ export async function GET(
   // OHUSEIRE_VINTAGE. DIY senscom stations stay untouched.
   if (isOhuseireLayerId(def.id)) {
     const all = await loadOhuseirePoints(snapshotDir());
-    const points: LayerPoint[] = ohuseirePointsIn(all, bbox);
+    const points: LayerPoint[] = ohuseirePointsIn(all, padBBox(bbox, 0.03, 0.06));
     return NextResponse.json({
       points,
       provenance: points.length > 0 ? "snapshot" : "empty",
@@ -768,7 +793,7 @@ export async function GET(
   // on the same gap). Vintage rides KLIIMA_VINTAGE (annual harvest).
   if (isKliimaLayerId(def.id)) {
     const points: LayerPoint[] = kliimaPointsIn(
-      KLIIMA_CELLS, kliimaSliceFor(def.id), bbox);
+      KLIIMA_CELLS, kliimaSliceFor(def.id), padBBox(bbox, 0.8, 1.4));
     return NextResponse.json({
       points,
       provenance: points.length > 0 ? "snapshot" : "empty",

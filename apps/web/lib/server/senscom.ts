@@ -10,10 +10,12 @@
 // in dims_p4_senscom.parse_senscom_dump); rows with unusable coords are
 // skipped, never scored as absence.
 
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { BBoxLike, LayerPoint } from "../layers";
+import { snapshotDir } from "./snapshot";
 
 /** Extract filename (same name the scorer's operator step writes). */
 export const SENSCOM_SNAPSHOT_NAME = "sensor-community-tallinn.json";
@@ -27,9 +29,18 @@ export function senscomCacheDir(): string {
  * Extract file path. SENSCOM_SNAPSHOT_PATH overrides the default for
  * operators who keep the daily pull outside /tmp (docker: mount the
  * cron cache here so the map serves watched air, not demo).
+ * When unset, checks `<snapshotDir>/senscom/sensor-community-tallinn.json`
+ * before falling back to `<tmpdir>/hf-senscom/sensor-community-tallinn.json`.
  */
 export function senscomSnapshotPath(): string {
-  return process.env.SENSCOM_SNAPSHOT_PATH ?? path.join(senscomCacheDir(), SENSCOM_SNAPSHOT_NAME);
+  if (process.env.SENSCOM_SNAPSHOT_PATH) {
+    return process.env.SENSCOM_SNAPSHOT_PATH;
+  }
+  const inSnapshot = path.join(snapshotDir(), "senscom", SENSCOM_SNAPSHOT_NAME);
+  if (fsSync.existsSync(inSnapshot)) {
+    return inSnapshot;
+  }
+  return path.join(senscomCacheDir(), SENSCOM_SNAPSHOT_NAME);
 }
 
 export interface SenscomSnapshot {

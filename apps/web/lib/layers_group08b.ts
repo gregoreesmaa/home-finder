@@ -113,7 +113,6 @@ export const GROUP08B_LAYERS: LayerDef[] = [
     source: `${SNAP} (kaardistatud 5+-korruselised hooned 5622, sh Tallinnas 5512; PROKSI-hinnang hoonete läheduse järgi, mitte tuulemõõtmine — see EI OLE ilmajaama mõõtmine)`,
     fallbackPoints: [
       { lat: 59.412, lon: 24.655 }, // Õismäe paneelelamud (proksi)
-      { lat: 59.36, lon: 24.66 }, // Nõmme eramud (kõrghoonetest kaugel)
     ],
   },
   {
@@ -125,7 +124,6 @@ export const GROUP08B_LAYERS: LayerDef[] = [
     source: `${SNAP} (kaardistatud MERERANNAJOON 885 joont/saart, järved välja — soolapritsme kauguse-hinnang; see EI OLE korrosioonikiiruse mõõtmine)`,
     fallbackPoints: [
       { lat: 59.468, lon: 24.821 }, // Pirita rand (mere ääres)
-      { lat: 59.36, lon: 24.66 }, // Nõmme (merest kaugel)
     ],
   },
 ];

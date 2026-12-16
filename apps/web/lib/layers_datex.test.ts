@@ -12,6 +12,7 @@ import {
   DATEX_TTL_S,
   bonusSpecForDatex,
   datexPointsForLayer,
+  datexStatusLine,
   datexStatusNoun,
   isDatexGeoLayer,
   isDatexLayerId,
@@ -117,5 +118,17 @@ describe("datex points (#763)", () => {
     expect(datexStatusNoun("datex-restrictions")).toBe("piirangud");
     expect(datexStatusNoun("datex-weather")).toBe("teeilmajaamad");
     expect(datexStatusNoun("datex-truckpark")).toBe("veoautoparklad");
+  });
+
+  it("formats 0-point status honestly for geo vs geometry-less feeds", () => {
+    expect(datexStatusLine("datex-weather", 0, "1 h")).toBe(
+      "TarkTee DATEX teeilmajaamad (1 h aken, tunni tõmme; vanus 1 h) · 0 punkti",
+    );
+    expect(datexStatusLine("datex-restrictions", 0, null)).toBe(
+      "TarkTee DATEX piirangud (24 h aken, öine tõmme) · olukorrad geomeetriata",
+    );
+    expect(datexStatusLine("datex-srti", 0, "2 h")).toBe(
+      "TarkTee DATEX ohuteated (6 h aken; vanus 2 h) · olukorrad geomeetriata",
+    );
   });
 });

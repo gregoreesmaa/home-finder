@@ -94,7 +94,7 @@ export const G02B_DECAY: Record<Group02bLayerId, number> = {
  * first value wins); the QL regex below is the bbox-prefilter shape.
  */
 export const G02B_TAGS: Record<Group02bLayerId, string> = {
-  liftproxy: 'n["building:levels"~"^([5-9]|[1-9][0-9]+)$"];',
+  liftproxy: 'nwr["building:levels"~"^([5-9]|[1-9][0-9]+)$"];',
 };
 
 /** Saturation midpoint (area-kind), see calibration note above. */

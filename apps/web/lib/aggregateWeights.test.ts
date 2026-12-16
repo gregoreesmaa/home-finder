@@ -142,16 +142,22 @@ describe("defaults completeness", () => {
     expect(w.parks).toBe(1.5);
     expect(w.grocery).toBe(1.75);
     expect(w.healthcare).toBe(1.75);
-    expect(w.harno).toBe(1.75);
     expect(w.schools).toBe(1.5);
     expect(w.kpo).toBe(1.75);
-    // empty-on-purpose / taste-only layers stay off
+    // empty-on-purpose / dead / flat / taste-only layers stay off
     expect(w.asumedia).toBe(0);
     expect(w.buildings).toBe(0);
     expect(w.canopy).toBe(0);
     expect(w.relief).toBe(0);
     expect(w.density).toBe(0);
     expect(w["delay-offpeak"]).toBe(0);
+    expect(w.harno).toBe(0);
+    expect(w.medre_gp).toBe(0);
+    expect(w.gbfs).toBe(0);
+    expect(w.floodzone).toBe(0);
+    expect(w.outage).toBe(0.25);
+    expect(w.gritbin).toBe(0.25);
+    expect(w.schoolbus).toBe(0.25);
   });
 
   it("ships calibrated: spot-checks for reassigned categories", () => {
@@ -166,6 +172,7 @@ describe("defaults completeness", () => {
     expect(c.poi_post).toBe("utilities");
     expect(c.soil).toBe("housing");
     expect(c.windsolar).toBe("utilities");
+    expect(c.wildcorr).toBe("environment");
   });
 
   it("gap layers: the 22 registered layers with no calib entry have explicit defaults", () => {
@@ -173,8 +180,8 @@ describe("defaults completeness", () => {
     const c = LAYER_CATEGORY as Record<string, AggregateCategory>;
     const gap: Record<string, [number, AggregateCategory]> = {
       busmesh: [1.5, "transport"],
-      "busmesh-sat": [1, "transport"],
-      "busmesh-sun": [1, "transport"],
+      "busmesh-sat": [0, "transport"],
+      "busmesh-sun": [0, "transport"],
       "datex-cameras": [0.5, "transport"],
       "datex-counters": [0.5, "transport"],
       "datex-restrictions": [0.5, "transport"],

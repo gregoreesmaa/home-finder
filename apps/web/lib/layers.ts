@@ -462,6 +462,8 @@ import {
   CARFRICTION_DEFS,
   CARFRICTION_TAGS,
   bonusSpecForCarfriction,
+  carfrictionAt,
+  isCarfrictionLayerId,
 } from "./layers_p4_carfriction";
 // MARUKOV-HOOK (#486): MARU per-KOV market choropleth tables live in
 // ./layers_maru (p41/p149/p43/p484 exact KOV fills; p421 refused).
@@ -1364,7 +1366,6 @@ const DECAY_KM: Record<LayerId, number> = {
   // layers_p4_maaparandus.ts MAAPARANDUS_DECAY — INERT placeholder, polygons
   // only: zero points, never evaluated).
   ...MAAPARANDUS_DECAY,
-  ...STATELAND_DECAY,  ...STATELAND_DECAY,
   // SOIL-HOOK (#617): soil contour radius (see layers_p4_soil.ts
   // SOIL_DECAY — INERT placeholder, polygons only: zero points, never
   // evaluated).
@@ -1936,7 +1937,6 @@ const TAGS: Record<LayerId, string> = {
   // layers_p4_maaparandus.ts MAAPARANDUS_TAGS — prose, NOT an Overpass
   // fragment).
   ...MAAPARANDUS_TAGS,
-  ...STATELAND_TAGS,  ...STATELAND_TAGS,
   // SOIL-HOOK (#617): soil contour source note (see
   // layers_p4_soil.ts SOIL_TAGS — prose, NOT an Overpass fragment).
   ...SOIL_TAGS,
@@ -2106,7 +2106,6 @@ export type BonusSpec =
   // half); sigma is the Euclidean fallback kernel width when the raster
   // is missing.
   | { kind: "cover"; sigma: number }
-  | { kind: "variety"; key: string; values: string[]; per: number; cap: number }
   // B6-HOOK (#133) + G07-HOOK (#140): nearest-source calmness/cleanliness
   // (0 on the source, 50 at halfM).
   | { kind: "quiet"; halfM: number }
@@ -2532,10 +2531,19 @@ export function goodnessAt(
   layer: LayerId = "parks",
 ): number | null {
   if (points.length === 0) return null;
+  // CARFRICTION-HOOK (#829): sparse-kind inverted nearby-count (never
+  // exponential proximity falloff).
+  if (isCarfrictionLayerId(layer)) {
+    return carfrictionAt(lat, lon, points);
+  }
   let best = Infinity;
+  let nearest: LayerPoint | null = null;
   for (const p of points) {
     const d = haversineKm(lat, lon, p.lat, p.lon);
-    if (d < best) best = d;
+    if (d < best) {
+      best = d;
+      nearest = p;
+    }
   }
   // G06B-HOOK (#139): inverse ("avoid") layers score 100·(1−2^(−d/half)):
   // 0 on top of a feature, 50 at half km, →100 far away. Mirrors the
@@ -2558,6 +2566,21 @@ export function goodnessAt(
   if (isOoklaLayerId(layer)) {
     const spec = ooklaBonusSpecFor(layer);
     return ooklaTileAt(lat, lon, points, spec.radiusM, spec.minTests)?.band ?? null;
+  }
+  const spec = bonusSpecFor(layer);
+  if (spec.kind === "dbands") {
+    const distM = best * 1000;
+    if (distM > spec.radiusM) return null;
+    for (const [edgeM, edgeBand] of spec.edges) {
+      if (distM <= edgeM) return edgeBand;
+    }
+    return null;
+  }
+  if (spec.kind === "qbands") {
+    const distM = best * 1000;
+    if (distM > spec.radiusM) return null;
+    const q = nearest?.q;
+    return typeof q === "number" && Number.isFinite(q) ? q : null;
   }
   return Math.round(100 * Math.exp(-best / DECAY_KM[layer]));
 }

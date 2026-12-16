@@ -130,4 +130,56 @@ describe("etak viewport proxy (#618)", () => {
     expect(res).toEqual({ ok: false, reason: "upstream" });
     expect(written).toHaveLength(0);
   });
+  it("prevents zero-width cache keys and queries WFS with the snapped bbox", async () => {
+    const small = { minlon: 24.61, minlat: 59.26, maxlon: 24.62, maxlat: 59.27 };
+    expect(etakCacheKey(small)).toBe("etak/24.60_59.25_24.65_59.30.json");
+    const seen: string[] = [];
+    await fetchEtakViewport(small, depsFor({}, seen));
+    expect(seen).toHaveLength(4);
+    for (const url of seen) {
+      expect(url).toContain("24.6%2C59.25%2C24.65%2C59.3%2CEPSG%3A4326");
+    }
+  });
+  it("refuses cumulative matched features exceeding ETAK_MAX_FEATURES across themes", async () => {
+    const seen: string[] = [];
+    const written: string[] = [];
+    const res = await fetchEtakViewport(BBOX, {
+      ...depsFor(
+        {
+          "e_306_margala_a": { numberMatched: 2000, features: [] },
+          "e_202_seisuveekogu_a": { numberMatched: 2000, features: [] },
+          "e_203_vooluveekogu_a": { numberMatched: 1500, features: [] },
+        },
+        seen,
+      ),
+      writeCache: async (key: string) => {
+        written.push(key);
+      },
+    });
+    expect(res).toEqual({ ok: false, reason: "too-wide" });
+    expect(written).toHaveLength(0);
+  });
+  it("computes union bbox across all rings of a MultiPolygon", async () => {
+    const seen: string[] = [];
+    const ring2 = [
+      [24.68, 59.32],
+      [24.69, 59.32],
+      [24.69, 59.33],
+      [24.68, 59.32],
+    ];
+    const multi = {
+      type: "Feature",
+      properties: { etak_id: 99, tyyp_tekst: "Soovik", muutmisaeg: "2020-01-01T00:00:00Z" },
+      geometry: { type: "MultiPolygon", coordinates: [[RING], [ring2]] },
+    };
+    const res = await fetchEtakViewport(
+      BBOX,
+      depsFor({ "e_306_margala_a": { numberMatched: 1, features: [multi] } }, seen),
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.areas).toHaveLength(1);
+    expect(res.areas[0]?.b).toEqual([24.62, 59.3, 24.69, 59.33]);
+    expect(res.areas[0]?.r).toEqual([RING, ring2]);
+  });
 });

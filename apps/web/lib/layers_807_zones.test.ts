@@ -195,14 +195,21 @@ describe("807 zones assemblers (direction + decay + unknown)", () => {
     expect(floodZones([])).toEqual([]);
   });
 
-  it("eelis: kind bands (kaitse/niit 55, raie 45)", () => {
+  it("eelis: kind bands (kaitse/niit 55, raie 45) filter by kind and drop offshore Paljassaare stray", () => {
     expect(EELIS_KIND_SCORE).toEqual({ kaitse: 55, niit: 55, raie: 45 });
-    const areas = [{ kiht: "kaitse", b: SQUARE_BBOX, r: SQUARE } as unknown as import("./layers_eelis").EelisArea];
-    expect(zoneScoreAt(C_LAT, C_LON, eelisZones("eeliskaitse", areas))).toBe(55);
-    expect(zoneScoreAt(C_LAT, C_LON, eelisZones("eelisniit", areas))).toBe(55);
-    expect(zoneScoreAt(C_LAT, C_LON, eelisZones("eelisraie", areas))).toBe(45);
-    expect(zoneScoreAt(FAR.lat, FAR.lon, eelisZones("eeliskaitse", areas))).toBeNull();
-    expect(eelisZones("parks", areas)).toEqual([]);
+    const mk = (kiht: "kaitse" | "niit" | "raie", zone_id = "1") =>
+      [{ kiht, zone_id, b: SQUARE_BBOX, r: SQUARE }] as unknown as import("./layers_eelis").EelisArea[];
+    const mixed = [...mk("kaitse"), ...mk("niit"), ...mk("raie", "999")];
+    expect(zoneScoreAt(C_LAT, C_LON, eelisZones("eeliskaitse", mixed))).toBe(55);
+    expect(zoneScoreAt(C_LAT, C_LON, eelisZones("eelisniit", mixed))).toBe(55);
+    expect(zoneScoreAt(C_LAT, C_LON, eelisZones("eelisraie", mixed))).toBe(45);
+    // Mismatched kinds must not cross-contaminate.
+    expect(eelisZones("eelisniit", mk("kaitse"))).toEqual([]);
+    expect(eelisZones("eelisraie", mk("kaitse"))).toEqual([]);
+    // Offshore Paljassaare stray (zone_id 546732811) is excluded.
+    expect(eelisZones("eelisraie", mk("raie", "546732811"))).toEqual([]);
+    expect(zoneScoreAt(FAR.lat, FAR.lon, eelisZones("eeliskaitse", mixed))).toBeNull();
+    expect(eelisZones("parks", mixed)).toEqual([]);
     expect(eelisZones("eeliskaitse", null)).toEqual([]);
   });
 
@@ -247,15 +254,17 @@ describe("807 zones assemblers (direction + decay + unknown)", () => {
   });
 
   it("noise: leg bands with min-wins (binding leg)", () => {
-    expect(noiseScoreForArea("Lden", 45)).toBe(85);
-    expect(noiseScoreForArea("Lden", 55)).toBe(65);
-    expect(noiseScoreForArea("Lden", 65)).toBe(40);
+    expect(noiseScoreForArea("Lden", 40)).toBe(85);
+    expect(noiseScoreForArea("Lden", 45)).toBe(65);
+    expect(noiseScoreForArea("Lden", 55)).toBe(40);
+    expect(noiseScoreForArea("Lden", 65)).toBe(20);
     expect(noiseScoreForArea("Lden", 80)).toBe(20);
-    expect(noiseScoreForArea("Lnight", 40)).toBe(85);
+    expect(noiseScoreForArea("Lnight", 35)).toBe(85);
+    expect(noiseScoreForArea("Lnight", 40)).toBe(65);
     expect(noiseScoreForArea("Lnight", 70)).toBe(20);
     expect(noiseScoreForArea("Lmax", 55)).toBeNull();
     const areas = [
-      { leg: "Lden", band_db: 45, b: SQUARE_BBOX, r: SQUARE },
+      { leg: "Lden", band_db: 40, b: SQUARE_BBOX, r: SQUARE },
       { leg: "Lnight", band_db: 70, b: SQUARE_BBOX, r: SQUARE },
     ] as unknown as import("./layers_p4_noise").NoiseArea[];
     // Binding (lowest) leg wins: min(85, 20) = 20.

@@ -496,3 +496,24 @@ describe("quiet-kind cleanliness (G07/G07D env-health)", () => {
     expect(scoredAt(empty, 5, 5)).toBeNull();
   });
 });
+
+describe("avoid-kind inverse proximity", () => {
+  const AVOID: BonusSpec = { kind: "avoid", half: 0.35 };
+
+  it("reads 0 on the hazard epicenter (never NaN/null), ~50 at half km, and rises toward 100", () => {
+    const box: BBoxLike = { minlon: 24.69, minlat: 59.43, maxlon: 24.71, maxlat: 59.44 };
+    const s = buildScoredField([{ lon: 24.7, lat: 59.435 }], box, 41, 41, 0.35, AVOID);
+    expect(scoredAt(s, 20, 20)).toBe(0);
+    const half = sampleScored(s, 24.7 + 0.35 / 57.29, 59.435);
+    expect(half?.value).toBeCloseTo(50, 0);
+    const far = sampleScored(s, 24.69, 59.44);
+    expect(far?.value).toBeGreaterThan(50);
+    expect(far?.value).toBeLessThanOrEqual(100);
+  });
+
+  it("stays null when no points are present", () => {
+    const box: BBoxLike = { minlon: 24.69, minlat: 59.43, maxlon: 24.71, maxlat: 59.44 };
+    const empty = buildScoredField([], box, 11, 11, 0.35, AVOID);
+    expect(scoredAt(empty, 5, 5)).toBeNull();
+  });
+});

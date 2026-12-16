@@ -92,7 +92,6 @@ export const SENSCOM_LAYERS: LayerDef[] = [
       // 2026-09-13 observed Tallinn location, DEMO fallback only (real
       // extract rows are served from the extract, never committed).
       { lat: 59.38, lon: 24.642 }, // Õismäe DIY-välisandur (demo)
-      { lat: 59.4374, lon: 24.7454 }, // Vanalinn (anduriteta demo-taust)
     ],
   },
 ];

@@ -69,6 +69,14 @@ const ESTONIA_CENTER: [number, number] = [25.0, 58.75];
 const ESTONIA_ZOOM = 7;
 const MAX_FETCH_CONCURRENCY = 12;
 
+// `parks` uses the server-side private-garden-filtered points endpoint rather
+// than the stale pre-fix offline walk raster.
+const POINTS_FIRST_LAYERS = new Set<LayerId>(["parks"]);
+
+// Taste-only tint layers have no scored points or walk raster; skip them
+// before fetching so /layers/aggregate does not fire wasted HTTP 500 requests.
+const TASTE_ONLY_LAYERS = new Set<LayerId>(["relief", "canopy"]);
+
 const FOCUS_PRESETS: readonly {
   label: string;
   center: [number, number];
@@ -286,16 +294,18 @@ export default function AggregatePage() {
     }
   }, [weights, multipliers, mode, expanded]);
 
-  // Fetch every layer's points (or prebuilt window raster fallback) for
-  // the settled view with bounded concurrency. Pins layers are
-  // markers-only by decision (no scored field) and are skipped before
-  // any fetch; demo/empty fetches with no window raster are excluded
-  // after (nodata honesty).
+  // Fetch every layer's prebuilt window raster first (falling back to
+  // points when /window returns non-OK or all-unknown; `parks` uses
+  // filtered points first) for the settled view with bounded concurrency.
+  // Pins layers and taste-only layers (relief, canopy) have no scored
+  // field and are skipped before any fetch; demo/empty fetches with no
+  // window raster are excluded after (nodata honesty).
   useEffect(() => {
     let cancelled = false;
     const id = ++requestRef.current;
     const fresh = () => !cancelled && id === requestRef.current;
     const eligible = LAYERS.filter((l) => {
+      if (TASTE_ONLY_LAYERS.has(l.id)) return false;
       try {
         return bonusSpecFor(l.id).kind !== "pins";
       } catch {
@@ -314,38 +324,56 @@ export default function AggregatePage() {
     const fetchOne = async (
       l: (typeof eligible)[number],
     ): Promise<FetchOutcome> => {
-      try {
-        const res = await fetchLayerPoints(l.id, view);
-        if (!fresh()) return null;
-        if (isUsableProvenance(res.provenance) && res.points.length > 0) {
-          return { feed: { id: l.id, title: l.title, points: res.points } };
-        }
-      } catch {
-        if (!fresh()) return null;
-      }
-      try {
-        const q = new URLSearchParams({
-          minlon: String(fetchGrid.bbox.minlon),
-          minlat: String(fetchGrid.bbox.minlat),
-          maxlon: String(fetchGrid.bbox.maxlon),
-          maxlat: String(fetchGrid.bbox.maxlat),
-          cols: String(fetchGrid.cols),
-          rows: String(fetchGrid.rows),
-        });
-        const winRes = await fetch(
-          `/api/layers/${encodeURIComponent(l.id)}/window?${q}`,
-        );
-        if (!fresh()) return null;
-        if (winRes.ok) {
-          const doc = cleanRaster(await winRes.json());
-          const raster = doc ? standardFromWalkRaster(doc) : null;
-          if (raster && raster.bytes.some((b) => b !== STANDARD_UNKNOWN)) {
-            return { feed: { id: l.id, title: l.title, raster } };
+      const tryWindow = async (): Promise<FetchOutcome> => {
+        try {
+          const q = new URLSearchParams({
+            minlon: String(fetchGrid.bbox.minlon),
+            minlat: String(fetchGrid.bbox.minlat),
+            maxlon: String(fetchGrid.bbox.maxlon),
+            maxlat: String(fetchGrid.bbox.maxlat),
+            cols: String(fetchGrid.cols),
+            rows: String(fetchGrid.rows),
+          });
+          const winRes = await fetch(
+            `/api/layers/${encodeURIComponent(l.id)}/window?${q}`,
+          );
+          if (!fresh()) return null;
+          if (winRes.ok) {
+            const doc = cleanRaster(await winRes.json());
+            const raster = doc ? standardFromWalkRaster(doc) : null;
+            if (raster && raster.bytes.some((b) => b !== STANDARD_UNKNOWN)) {
+              return { feed: { id: l.id, title: l.title, raster } };
+            }
           }
+        } catch {
+          if (!fresh()) return null;
         }
-      } catch {
-        if (!fresh()) return null;
+        return null;
+      };
+      const tryPoints = async (): Promise<FetchOutcome> => {
+        try {
+          const res = await fetchLayerPoints(l.id, view);
+          if (!fresh()) return null;
+          if (isUsableProvenance(res.provenance) && res.points.length > 0) {
+            return { feed: { id: l.id, title: l.title, points: res.points } };
+          }
+        } catch {
+          if (!fresh()) return null;
+        }
+        return null;
+      };
+
+      if (POINTS_FIRST_LAYERS.has(l.id)) {
+        const pts = await tryPoints();
+        if (pts || !fresh()) return pts;
+        const win = await tryWindow();
+        if (win || !fresh()) return win;
+        return { excluded: l.title };
       }
+      const win = await tryWindow();
+      if (win || !fresh()) return win;
+      const pts = await tryPoints();
+      if (pts || !fresh()) return pts;
       return { excluded: l.title };
     };
 

@@ -1472,3 +1472,28 @@ describe("layer dropdown stepping", () => {
     expect(stepLayerId("nope" as never, 1)).toBe(LAYERS[0].id);
   });
 });
+
+describe("goodnessAt kernel dispatch (carfriction / dbands / qbands)", () => {
+  it("delegates carfriction to carfrictionAt (sparse inverted count)", () => {
+    const dense = Array.from({ length: 60 }, () => ({ lat: 59.4374, lon: 24.7454 }));
+    expect(goodnessAt(59.4374, 24.7454, dense, "carfriction")).toBe(50);
+    expect(goodnessAt(59.35, 24.6, dense, "carfriction")).toBe(100);
+    expect(goodnessAt(59.4374, 24.7454, [], "carfriction")).toBeNull();
+  });
+
+  it("uses exact band lookup for dbands and returns null beyond cutoff", () => {
+    const pt = [{ lat: 59.4374, lon: 24.7454 }];
+    // sport_hall edges: <=500m -> 80, <=1000m -> 65, <=2000m -> 50, >2000m -> null
+    expect(goodnessAt(59.4374, 24.7454, pt, "sport_hall")).toBe(80);
+    expect(goodnessAt(59.4374 + 0.75 / 111.2, 24.7454, pt, "sport_hall")).toBe(65);
+    expect(goodnessAt(59.4374 + 1.5 / 111.2, 24.7454, pt, "sport_hall")).toBe(50);
+    expect(goodnessAt(59.4374 + 3.0 / 111.2, 24.7454, pt, "sport_hall")).toBeNull();
+  });
+
+  it("uses nearest quality band for qbands and returns null beyond cutoff or without q", () => {
+    const pt = [{ lat: 59.4374, lon: 24.7454, q: 75 }];
+    expect(goodnessAt(59.4374, 24.7454, pt, "tervise")).toBe(75);
+    expect(goodnessAt(59.4374 + 2.0 / 111.2, 24.7454, pt, "tervise")).toBeNull();
+    expect(goodnessAt(59.4374, 24.7454, [{ lat: 59.4374, lon: 24.7454 }], "tervise")).toBeNull();
+  });
+});

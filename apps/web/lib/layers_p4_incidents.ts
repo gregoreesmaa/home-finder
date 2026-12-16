@@ -148,11 +148,13 @@ export function incidentPointsForCache(body: unknown): IncidentPoint[] {
       }
     }
     if (!first) continue;
-    const mag = Number(rec.properties?.magnitudeOfDelay);
+    const raw = rec.properties?.magnitudeOfDelay;
     out.push({
       ...first,
       magnitude:
-        Number.isInteger(mag) && mag >= 0 && mag <= 4 ? mag : null,
+        typeof raw === "number" && Number.isInteger(raw) && raw >= 0 && raw <= 4
+          ? raw
+          : null,
     });
   }
   return out;
@@ -189,11 +191,13 @@ export function incidentPointsForPoleTable(body: unknown): IncidentPoint[] {
       }
     }
     if (!first) continue;
-    const mag = Number(rec.magnitude);
+    const raw = rec.magnitude;
     out.push({
       ...first,
       magnitude:
-        Number.isInteger(mag) && mag >= 0 && mag <= 4 ? mag : null,
+        typeof raw === "number" && Number.isInteger(raw) && raw >= 0 && raw <= 4
+          ? raw
+          : null,
     });
   }
   return out;

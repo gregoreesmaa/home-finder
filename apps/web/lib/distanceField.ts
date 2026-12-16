@@ -420,7 +420,7 @@ export function buildScoredField(
         continue;
       }
       const raw = 100 * (1 - Math.pow(2, -d / spec.half));
-      direct[k] = raw >= 3 ? Math.min(100, raw) : NaN;
+      direct[k] = Math.min(100, Math.max(0, raw));
     }
     return { field, bonus, sigmaKm, direct };
   }

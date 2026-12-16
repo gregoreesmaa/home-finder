@@ -151,9 +151,9 @@ describe.each(KERNELS.map((k) => k.name))("kernel adapter: %s", (name) => {
     } else {
       expect(known).toBeGreaterThan(0);
     }
-    // Sparse/quiet/variety are legitimately known everywhere (measured
+    // Sparse/quiet/avoid/variety are legitimately known everywhere (measured
     // open / calm / nearby); kernels with gaps must keep them unknown.
-    if (["area", "trips", "cover", "bands", "tileband", "qbands", "dbands", "avoid"].includes(name)) {
+    if (["area", "trips", "cover", "bands", "tileband", "qbands", "dbands"].includes(name)) {
       expect(unknown).toBeGreaterThan(0);
     }
   });

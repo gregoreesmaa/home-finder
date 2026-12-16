@@ -91,11 +91,24 @@ export function isSaneEtakBbox(b: EtakViewportBbox): boolean {
   return w >= -180 && e <= 180 && s >= -90 && n <= 90 && w < e && s < n;
 }
 
+/** Grid-snapped bbox: floor min*, ceil max* (never zero-width). */
+function snapEtakBbox(b: EtakViewportBbox): EtakViewportBbox {
+  const g = ETAK_GRID_DEG;
+  const floorSnap = (v: number) => Math.floor(v / g + 1e-9) * g;
+  const ceilSnap = (v: number) => Math.ceil(v / g - 1e-9) * g;
+  const minlon = Number(floorSnap(b.minlon).toFixed(6));
+  const minlat = Number(floorSnap(b.minlat).toFixed(6));
+  let maxlon = Number(ceilSnap(b.maxlon).toFixed(6));
+  let maxlat = Number(ceilSnap(b.maxlat).toFixed(6));
+  if (maxlon <= minlon) maxlon = Number((minlon + g).toFixed(6));
+  if (maxlat <= minlat) maxlat = Number((minlat + g).toFixed(6));
+  return { minlon, minlat, maxlon, maxlat };
+}
+
 /** Grid-snapped cache key (settled pans share keys, stable across runs). */
 export function etakCacheKey(b: EtakViewportBbox): string {
-  const g = ETAK_GRID_DEG;
-  const snap = (v: number) => (Math.floor(v / g) * g).toFixed(2);
-  return `etak/${snap(b.minlon)}_${snap(b.minlat)}_${snap(b.maxlon)}_${snap(b.maxlat)}.json`;
+  const s = snapEtakBbox(b);
+  return `etak/${s.minlon.toFixed(2)}_${s.minlat.toFixed(2)}_${s.maxlon.toFixed(2)}_${s.maxlat.toFixed(2)}.json`;
 }
 
 function ringBox(ring: number[][]): [number, number, number, number] | null {
@@ -112,6 +125,23 @@ function ringBox(ring: number[][]): [number, number, number, number] | null {
     if (lat < s) s = lat;
     if (lon > e) e = lon;
     if (lat > n) n = lat;
+  }
+  if (!Number.isFinite(w)) return null;
+  return [w, s, e, n];
+}
+
+function ringsBox(rings: number[][][]): [number, number, number, number] | null {
+  let w = Infinity,
+    s = Infinity,
+    e = -Infinity,
+    n = -Infinity;
+  for (const ring of rings) {
+    const rb = ringBox(ring);
+    if (!rb) return null;
+    if (rb[0] < w) w = rb[0];
+    if (rb[1] < s) s = rb[1];
+    if (rb[2] > e) e = rb[2];
+    if (rb[3] > n) n = rb[3];
   }
   if (!Number.isFinite(w)) return null;
   return [w, s, e, n];
@@ -142,7 +172,7 @@ function decodeFeature(theme: EtakTheme, f: WfsFeature): EtakArea | null {
     if (Array.isArray(outer) && outer.length >= 3) rings.push(outer);
   }
   if (rings.length === 0) return null;
-  const box = ringBox(rings[0]);
+  const box = ringsBox(rings);
   if (!box) return null;
   const etakId = props.etak_id;
   const zoneId =
@@ -172,6 +202,7 @@ export async function fetchEtakViewport(
   deps: EtakViewportDeps,
 ): Promise<EtakViewportResult> {
   if (!isSaneEtakBbox(bbox)) return { ok: false, reason: "bad-bbox" };
+  const snapped = snapEtakBbox(bbox);
   const key = etakCacheKey(bbox);
   const now = deps.nowMs ?? Date.now();
   try {
@@ -199,12 +230,15 @@ export async function fetchEtakViewport(
       request: "GetFeature",
       typeNames,
       srsName: "EPSG:4326",
-      bbox: [bbox.minlon, bbox.minlat, bbox.maxlon, bbox.maxlat].join(",") + ",EPSG:4326",
+      bbox:
+        [snapped.minlon, snapped.minlat, snapped.maxlon, snapped.maxlat].join(",") +
+        ",EPSG:4326",
       outputFormat: "application/json",
       ...extra,
     });
   const headers = { "User-Agent": ETAK_WFS_UA };
   const areas: EtakArea[] = [];
+  let totalMatched = 0;
   for (const theme of Object.keys(ETAK_WFS_TYPES) as EtakTheme[]) {
     let first: { numberMatched?: unknown; features?: unknown };
     try {
@@ -220,7 +254,9 @@ export async function fetchEtakViewport(
     const matched =
       typeof first.numberMatched === "number" ? first.numberMatched : Number(first.numberMatched);
     const features = Array.isArray(first.features) ? (first.features as WfsFeature[]) : [];
-    if (Number.isFinite(matched) && (matched as number) > ETAK_MAX_FEATURES) {
+    const matchedCount = Number.isFinite(matched) ? (matched as number) : features.length;
+    totalMatched += matchedCount;
+    if (totalMatched > ETAK_MAX_FEATURES) {
       return { ok: false, reason: "too-wide" };
     }
     let pages = features;

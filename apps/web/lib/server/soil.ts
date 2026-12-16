@@ -140,6 +140,23 @@ function ringBox(ring: number[][]): [number, number, number, number] | null {
   return [w, s, e, n];
 }
 
+function ringsBox(rings: number[][][]): [number, number, number, number] | null {
+  let w = Infinity,
+    s = Infinity,
+    e = -Infinity,
+    n = -Infinity;
+  for (const ring of rings) {
+    const rb = ringBox(ring);
+    if (!rb) return null;
+    if (rb[0] < w) w = rb[0];
+    if (rb[1] < s) s = rb[1];
+    if (rb[2] > e) e = rb[2];
+    if (rb[3] > n) n = rb[3];
+  }
+  if (!Number.isFinite(w)) return null;
+  return [w, s, e, n];
+}
+
 function centroidInUrban(box: [number, number, number, number]): boolean {
   const lon = (box[0] + box[2]) / 2;
   const lat = (box[1] + box[3]) / 2;
@@ -174,7 +191,7 @@ function decodeFeature(f: WfsFeature): { area?: SoilArea; undecoded?: boolean } 
     if (Array.isArray(outer) && outer.length >= 3) rings.push(outer);
   }
   if (rings.length === 0) return { undecoded: true };
-  const box = ringBox(rings[0]);
+  const box = ringsBox(rings);
   if (!box) return { undecoded: true };
   if (centroidInUrban(box)) return {};
   const cls: SoilClass = soilClassForFamily(family);

@@ -53,10 +53,9 @@ export const CATEGORY_LABEL: Record<AggregateCategory, string> = {
  * appear exactly once.
  */
 export const LAYER_CATEGORY: Record<LayerId, AggregateCategory> = {
-  // nature (7 calibrated)
+  // nature (6 calibrated)
   parks: "nature",
   forage: "nature",
-  wildcorr: "nature",
   relief: "nature",
   canopy: "nature",
   forest: "nature",
@@ -181,7 +180,8 @@ export const LAYER_CATEGORY: Record<LayerId, AggregateCategory> = {
   fishbowl: "housing",
   mossrisk: "housing",
   saltspray: "housing",
-  // environment (27 calibrated)
+  // environment (28 calibrated)
+  wildcorr: "environment",
   eeliskaitse: "environment",
   eelisniit: "environment",
   kalmistu: "environment",
@@ -254,7 +254,7 @@ export const DEFAULT_WEIGHTS: Record<LayerId, number> = {
   relief: 0, // Unscored taste tint (hinnanguta); off by default.
   canopy: 0, // Taste-only canopy tint with no rating; off by default in aggregate.
   forest: 0.5, // Detected canopy change is background greenery context, weakly decision-linked.
-  lawncare: 0.5, // Mowed-green upkeep signal; streetscape upkeep, not a core need.
+  lawncare: 0, // Flat/broken proxy; off by default after 20-shard audit.
   // ---- stores ----
   grocery: 1.75, // Walkable food shopping is the single most-used everyday convenience.
   dailyshop: 2, // Daily grocery proximity is a universal top buyer/renter priority.
@@ -263,19 +263,19 @@ export const DEFAULT_WEIGHTS: Record<LayerId, number> = {
   // ---- transport ----
   transit: 2, // Frequent-transit walk access drives daily commute for car-free and one-car households.
   busmesh: 1.5, // Weekday transfer-node depth refines base transit access; below transit/gtfsstops 2.0.
-  "busmesh-sat": 1, // Saturday transfer service thinner; secondary to weekday mesh.
-  "busmesh-sun": 1, // Sunday transfer service thinner; secondary to weekday mesh.
+  "busmesh-sat": 0, // Flat/redundant weekend mesh; off by default after 20-shard audit.
+  "busmesh-sun": 0, // Flat/redundant weekend mesh; off by default after 20-shard audit.
   gtfsstops: 2, // Scheduled transit access is the single most decision-relevant mobility layer.
   cycling: 1.25, // Bike-lane density matters to commuters/casual riders; secondary to transit and walking.
   walkability: 1.5, // Dense connected street grid underpins car-light everyday life for almost all buyers.
   blockwalk: 1.5, // Everyday sidewalk/paving walkability is core livability.
   pedinfra: 1.25, // Sidewalk density matters daily on foot, but largely overlaps walkability signal.
-  alley: 0.25, // Back-alley proximity is cartographic trivia with no plausible buyer demand.
+  alley: 0, // Flat/broken proxy; off by default after 20-shard audit.
   parking: 0.25, // Weak regional signal (#827): estates have their own
     // parking, and mapped-lot proximity says nothing about paid zones /
     // permits / free spots. Slider it back up if you care.
   carfriction: 1, // Driving-restriction density is a real car-hardship signal; moderate until calibrated.
-  gbfs: 1, // Bikeshare station access is a real everyday mobility option.
+  gbfs: 0, // Empty/inert dataset; off by default after 20-shard audit.
   "shed-15-peak": 1.5, // Peak 15-min catchment decides commute feasibility (delay-morning parity).
   "shed-15-offpeak": 0.5, // Free-flow reference catchment; small residual so off-peak reachability still counts.
   "shed-30-peak": 1.25, // Peak 30-min catchment; wide-radius commute option (delay-worst parity).
@@ -295,8 +295,8 @@ export const DEFAULT_WEIGHTS: Record<LayerId, number> = {
   // ---- health ----
   healthcare: 1.75, // Pharmacy/doctor proximity is high-stakes for elderly, families, chronic care.
   medspecial: 1.5, // Hospital/dentist access is a high-priority healthcare need across ages.
-  medre_gp: 1.75, // Everyday GP access is core for family buyers/renters.
-  medre_clinic: 1.5, // Clinic proximity matters slightly less than own GP list.
+  medre_gp: 0, // Empty/inert dataset; off by default after 20-shard audit.
+  medre_clinic: 0, // Empty/inert dataset; off by default after 20-shard audit.
   poi_pharmacy: 1.5, // Pharmacy slice; just below full healthcare (1.75).
   industprox: 1.5, // Industrial air-quality proximity is a top-tier health concern for families.
   vectorhabitat: 1.25, // Tick/mosquito habitat is a widely felt health nuisance in a forest-rich region.
@@ -308,23 +308,23 @@ export const DEFAULT_WEIGHTS: Record<LayerId, number> = {
   hydrants: 0.5, // Hydrant proximity is firefighter infrastructure, invisible to buyer decisions.
   dispatch: 1.25, // Combined 112-services proximity restates safety/emergency; moderate to limit overlap.
   evac: 0.5, // Trunk-road proxy, not an official evacuation plan — background resilience only.
-  paaste: 1.25, // Rescue-command coverage is reassurance-level safety.
+  paaste: 0, // Empty/inert dataset; off by default after 20-shard audit.
   roadsafety: 1.25, // Crossing/calming density proxies child/pedestrian safety.
   accblack: 1.5, // Measured severe-crash blackspots are hard road-danger data buyers act on.
   seveso: 1.75, // Major-accident hazard zones are a hard avoidance factor.
-  woodfire: 1.25, // Wooden-house fire-spread risk is a genuine safety factor in timber districts (e.g. Kalamaja).
+  woodfire: 0, // Flat/broken proxy; off by default after 20-shard audit.
   wildfire: 1.25, // Forest-fire buffer/defensible space is a material safety factor for forest-edge homes.
   oiltank: 1, // Fuel-tank proximity is a moderate hazard/nuisance flag worth a default point.
   slidebuf: 0.75, // Cliff/rockfall collapse proximity is a real but highly localized geohazard.
   surgeroad: 1, // Storm-surge street impassability is a concrete access/safety risk on coastal roads.
   darkness: 1.25, // Street lighting drives perceived evening safety.
   // ---- education ----
-  schoolbus: 1.25, // Walkable school-with-stop access is a core family criterion.
+  schoolbus: 0.25, // Redundant/flat in Tallinn; down-weighted after 20-shard audit.
   schools: 1.5, // School/kindergarten walk distance decides family purchases; irrelevant only to child-free buyers.
   ehis_school: 1.5, // Measured-school slice of the schools (1.5) walk-distance signal.
   ehis_kindergarten: 1.5, // Kindergarten walk distance decides family purchases like schools (1.5).
   ehis_hobby: 1, // Hobby-school plus; active-lifestyle convenience at recspecial parity (1.0).
-  harno: 1.75, // School exam quality is a top family-buyer decision factor.
+  harno: 0, // Empty/inert dataset; off by default after 20-shard audit.
   libraries: 0.75, // Library proximity a steady family/student plus, weaker than schools themselves.
   poi_library: 0.75, // Long-tail slice of libraries (0.75).
   // ---- leisure ----
@@ -339,7 +339,7 @@ export const DEFAULT_WEIGHTS: Record<LayerId, number> = {
   manguvaljakud: 1.25, // Playground in walking distance matters to family buyers.
   tanavasport: 0.75, // Outdoor gyms/skate/disc-golf appeal to active buyers.
   talisuplus: 0.5, // Winter-swimming spots serve a niche hobby.
-  skis: 1, // Groomed ski-trail access is a real winter plus in Estonia.
+  skis: 0, // Empty/inert dataset; off by default after 20-shard audit.
   saunad: 0.75, // Public sauna nearby is everyday convenience in Estonia.
   moorage: 0.25, // Harbour/berth proximity is pure boating-niche signal.
   koertepargid: 0.5, // Barking-avoidance; relevant only to sensitive buyers/owners.
@@ -355,20 +355,20 @@ export const DEFAULT_WEIGHTS: Record<LayerId, number> = {
   korterstock: 0.75, // Apartment density / rental liquidity matters to investors and renters, less to owner-occupiers.
   liftproxy: 0.5, // Tall-building proximity as lift proxy matters to elderly/mobility buyers only.
   plaster: 0.25, // Plaster-facade craftsmanship proxy is an enthusiast aesthetic, not a market driver.
-  maaparcel: 0.75, // Ownership-form cadastre info is useful context, not a quality score.
-  planktpr: 1.5, // Planned land use shapes future neighbours and value.
+  maaparcel: 0, // Empty/inert dataset; off by default after 20-shard audit.
+  planktpr: 0, // Empty/inert dataset; off by default after 20-shard audit.
   stateland: 0.5, // State-land/auction adjacency is niche buyer trivia.
   kovedas: 1.25, // Resale attractiveness composite is core buyer downside protection.
   kovkaive: 1, // Market depth signals resale liquidity risk.
   kovkasv: 1.25, // Municipal price trend directly informs buyer value/investment judgement.
-  kovkiirus: 0.5, // Turnover-change layer is explicitly weak and capped; low trust weight.
+  kovkiirus: 0, // Flat/broken proxy; off by default after 20-shard audit.
   asumedia: 0, // Pending estimate with empty field (no subdistricts meet MIN_N) — keep off until data exists.
   rentbleed: 0.75, // Student-rent pressure proxy matters to renters/peace-seekers near universities.
-  upcycle: 0.5, // Abandoned-building redevelopment potential is investor-niche, not owner-occupier relevant.
+  upcycle: 0, // Flat/broken proxy; off by default after 20-shard audit.
   privroad: 1.25, // Private-road maintenance burden is a real hidden cost risk for buyers.
-  taxidoor: 0.25, // Mapped-entrance findability is an explicitly weak proxy, near-noise.
+  taxidoor: 0, // Flat/broken proxy; off by default after 20-shard audit.
   kpo: 1.75, // Building bans/conditions directly constrain what owners can do.
-  buildout: 0.75, // Future-densification pressure is worth a mild default signal, mostly for long-horizon buyers.
+  buildout: 0, // Flat/broken proxy; off by default after 20-shard audit.
   ehitus: 1, // Nearby construction signals a developing area but also years of disturbance; moderate everyday relevance.
   kovehit: 1, // Local oversupply flags price-drop risk.
   buildings: 0, // Taste-only height tint with no rating; off by default in aggregate.
@@ -383,18 +383,18 @@ export const DEFAULT_WEIGHTS: Record<LayerId, number> = {
   kalmistu: 0.5, // Cemetery-green quiet is a soft plus, neutral overall.
   commbleed: 1, // Commercial-zone traffic/noise spillover affects residential calm in mixed districts.
   noise: 2, // Chronic strategic noise is the most common home dealbreaker.
-  floodzone: 1.5, // Flood-zone membership is catastrophic-risk info buyers pay for despite thin Tallinn data.
+  floodzone: 0, // Empty/inert dataset; off by default after 20-shard audit.
   quarry: 1.25, // Quarry/blasting proximity is a strong but rare local negative.
   brownsoil: 1.25, // Former-industrial soil contamination risk matters to families and gardeners.
   etak: 1, // Wetland/water/yard zone overlay flags moisture and drainage context.
   maaparandus: 0.75, // Drainage/moisture risk matters mostly to suburban house buyers.
   drainage: 1, // Open-water/wetland drainage proxy flags damp-basement risk worth a full point.
-  eelisraie: 0.25, // Single-record logging change flag, not a livability gradient.
+  eelisraie: 0, // Empty/inert dataset; off by default after 20-shard audit.
   odorsrc: 1.5, // Treatment-plant/landfill odor ruins livability where present; high avoidance weight.
-  senscom: 0.5, // Uncalibrated DIY sensor density is a weak signal.
-  ohuseire: 0.5, // Only 3 official stations; weak proxy, curiosity value.
-  kliima_frost: 0.5, // 70 km climate cell is far too coarse to differentiate homes.
-  kliima_wet: 0.5, // Same coarse-cell caveat as frost; background context only.
+  senscom: 0, // Flat/broken proxy; off by default after 20-shard audit.
+  ohuseire: 0, // Flat/broken proxy; off by default after 20-shard audit.
+  kliima_frost: 0, // Flat/broken proxy; off by default after 20-shard audit.
+  kliima_wet: 0, // Flat/broken proxy; off by default after 20-shard audit.
   viirs: 0.5, // Night-sky brightness (2016 composite) is stargazer niche.
   daylight: 1, // Building-density daylight spaciousness shapes daily comfort.
   dayopen: 1, // Sky openness/daylight overshadowing affects everyday living quality.
@@ -414,13 +414,13 @@ export const DEFAULT_WEIGHTS: Record<LayerId, number> = {
   water: 0.25, // Public taps/wells serve hikers and dog walkers only — not a housing decision factor.
   waste: 1, // Bottle/recycling drop-off proximity is routine Estonian everyday logistics.
   compost: 0.5, // Waste-station proximity is a convenience, rarely decision-driving.
-  outage: 1.25, // Power reliability matters; grid mostly reliable so moderate.
+  outage: 0.25, // Redundant/flat in Tallinn; down-weighted after 20-shard audit.
   skyview: 0.25, // Open-sky satellite-internet suitability is a rare tech edge case.
   postal: 1, // Post office/parcel-locker access is a genuine everyday errand factor.
   mailbox: 0.5, // Post-box proximity is trivial daily convenience in the parcel-locker era.
   poi_post: 1, // Long-tail slice of postal (1.0); moved to utilities for sibling parity.
   leafdrop: 0.5, // Garden-waste collection point; niche convenience for house owners.
-  gritbin: 0.75, // Winter maintenance proxy matters for walkability/safety in Estonian winters.
+  gritbin: 0.25, // Redundant/flat in Tallinn; down-weighted after 20-shard audit.
   // ---- community ----
   fixit: 0.5, // Complaint density measures reporting behaviour, not liveability; low trust.
   raamatukapid: 0.25, // 18 bookcases; charming but not decision-relevant.
@@ -619,7 +619,6 @@ export const AGGREGATE_PRESETS: readonly AggregatePreset[] = [
       schools: 2,
       ehis_school: 2,
       ehis_kindergarten: 2,
-      harno: 2,
       manguvaljakud: 2,
       parks: 1.75,
       nightlife: 0,
@@ -648,7 +647,6 @@ export const AGGREGATE_PRESETS: readonly AggregatePreset[] = [
       walkability: 2,
       blockwalk: 2,
       cycling: 2,
-      gbfs: 1.75,
       dailyshop: 2,
       grocery: 2,
       thirdplace: 1.75,
@@ -676,7 +674,6 @@ export const AGGREGATE_PRESETS: readonly AggregatePreset[] = [
     weights: {
       noise: 2,
       parks: 2,
-      forest: 1.5,
       forage: 1,
       odorsrc: 2,
       industprox: 2,

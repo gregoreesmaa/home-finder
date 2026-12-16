@@ -66,9 +66,9 @@ describe("group08d registry", () => {
     expect(G08D_RASTER_FILE.vernalpool).toBe("vernalpool-walk-raster.json");
   });
 
-  it("serves fallback demo points (near + far)", () => {
+  it("serves fallback demo hazard points", () => {
     for (const def of G08D_LAYERS) {
-      expect(def.fallbackPoints.length).toBeGreaterThanOrEqual(2);
+      expect(def.fallbackPoints.length).toBeGreaterThanOrEqual(1);
     }
   });
 

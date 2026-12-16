@@ -51,6 +51,8 @@ import {
   type DiscoveryPillarId,
   type DiscoveryResult,
 } from "../lib/discoveryPillars";
+import { FOREST_CLASS_SCORE } from "../lib/layers_p4_forest";
+import { SHED_BUDGET_SCORE } from "../lib/layers_p4_tomtom_sheds";
 
 const TALLINN_CENTER: [number, number] = [24.7536, 59.437];
 const TALLINN_ZOOM = 11.4;
@@ -275,10 +277,11 @@ async function fetchPolygonAreaFeed(
     const polyAreas: Array<{ ring: [number, number][]; score: number }> = [];
 
     if (id === "shed-15-peak") {
+      const insideScore = SHED_BUDGET_SCORE[900];
       for (const item of rawAreas) {
         if (!item || typeof item !== "object") continue;
         const ring = toLonLatRing((item as { ring?: unknown }).ring, true);
-        if (ring) polyAreas.push({ ring, score: 92 });
+        if (ring) polyAreas.push({ ring, score: insideScore });
       }
       if (polyAreas.length === 0) return null;
       return {
@@ -313,6 +316,29 @@ async function fetchPolygonAreaFeed(
       };
     }
 
+    if (id === "forest") {
+      for (const item of rawAreas) {
+        if (!item || typeof item !== "object") continue;
+        const o = item as { cls?: unknown; r?: unknown };
+        const score =
+          typeof o.cls === "number" && o.cls in FOREST_CLASS_SCORE
+            ? FOREST_CLASS_SCORE[o.cls]
+            : 30;
+        pushMultiRings(o.r, score);
+      }
+      if (polyAreas.length === 0) return null;
+      return {
+        id,
+        title,
+        raster: rasterizePolygonAreas(
+          polyAreas,
+          grid,
+          STANDARD_UNKNOWN,
+          "min",
+        ),
+      };
+    }
+
     const spec: {
       inside: number;
       outside: number;
@@ -322,9 +348,7 @@ async function fetchPolygonAreaFeed(
         ? { inside: 10, outside: 100, combine: "min" }
         : id === "floodzone"
           ? { inside: 15, outside: 100, combine: "min" }
-          : id === "forest"
-            ? { inside: 20, outside: 95, combine: "min" }
-            : { inside: 90, outside: 25, combine: "max" };
+          : { inside: 90, outside: 25, combine: "max" };
 
     for (const item of rawAreas) {
       if (!item || typeof item !== "object") continue;

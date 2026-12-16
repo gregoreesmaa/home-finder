@@ -99,7 +99,6 @@ export const G08D_LAYERS: LayerDef[] = [
     source: `${SNAP} (kaardistatud ajutised tiigid/vannid 17, intermittent=yes; PROKSI-hinnang, mitte üleujutuskaart ega veetaseme mõõtmine — kraavid/jõed/sood välja, need on p50 drenaaž)`,
     fallbackPoints: [
       { lat: 59.4425, lon: 24.7972 }, // Lasnamäe-äärne ajutine tiik (proksi)
-      { lat: 59.4374, lon: 24.7454 }, // Vanalinn (lähim ajutine tiik 1,1 km)
     ],
   },
 ];

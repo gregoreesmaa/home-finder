@@ -17,7 +17,7 @@ import type { BBoxLike, LayerId } from "./layers";
 import type { FloodArea } from "./layers_flood";
 import { FLOOD_ZONE_SCORE } from "./layers_flood";
 import type { EelisArea } from "./layers_eelis";
-import { EELIS_KIND, EELIS_KIND_SCORE } from "./layers_eelis";
+import { EELIS_KIND, EELIS_KIND_SCORE, eelisAreasForKind } from "./layers_eelis";
 import type { SevesoArea } from "./layers_p4_seveso";
 import { SEVESO_DANGER_SCORE } from "./layers_p4_seveso";
 import type { StatelandArea } from "./layers_p4_stateland";
@@ -182,9 +182,12 @@ export function floodZones(areas: FloodArea[] | null | undefined): Zone[] {
 }
 
 export function eelisZones(layer: LayerId, areas: EelisArea[] | null | undefined): Zone[] {
-  const score = (EELIS_KIND_SCORE as Record<string, number>)[EELIS_KIND[layer as keyof typeof EELIS_KIND] ?? ""];
+  const kind = EELIS_KIND[layer as keyof typeof EELIS_KIND];
+  if (!kind) return [];
+  const score = EELIS_KIND_SCORE[kind];
   if (!Number.isFinite(score)) return [];
-  return zonesFromClassAreas(areas, (a) => RINGS(a.r), (a) => BBOX(a.b), () => score);
+  const filtered = eelisAreasForKind(areas, kind);
+  return zonesFromClassAreas(filtered, (a) => RINGS(a.r), (a) => BBOX(a.b), () => score);
 }
 
 export function sevesoZones(areas: SevesoArea[] | null | undefined): Zone[] {

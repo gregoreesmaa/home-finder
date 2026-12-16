@@ -16,6 +16,7 @@ import {
   isNoiseLayerId,
   isNoisePolygonOnlyLayer,
   noiseFillColor,
+  noiseScoreForArea,
 } from "./layers_p4_noise";
 
 const GOOD = {
@@ -78,5 +79,20 @@ describe("noise registry (#625)", () => {
     expect(NOISE_NO_METRO).toBe(true);
     expect(NOISE_LEGS).toEqual(["Lden", "Lnight"]);
     expect(NOISE_HOOK).toContain("NOISE-HOOK (#625)");
+  });
+
+  it("scores 5 dB lower-bound bands using upper edge bandDb + 4.9 (dims_p4_noisemap parity)", () => {
+    expect(noiseScoreForArea("Lden", 40)).toBe(85);
+    expect(noiseScoreForArea("Lden", 45)).toBe(65);
+    expect(noiseScoreForArea("Lden", 50)).toBe(65);
+    expect(noiseScoreForArea("Lden", 55)).toBe(40);
+    expect(noiseScoreForArea("Lden", 60)).toBe(40);
+    expect(noiseScoreForArea("Lden", 65)).toBe(20);
+    expect(noiseScoreForArea("Lnight", 35)).toBe(85);
+    expect(noiseScoreForArea("Lnight", 40)).toBe(65);
+    expect(noiseScoreForArea("Lnight", 50)).toBe(40);
+    expect(noiseScoreForArea("Lnight", 60)).toBe(20);
+    expect(noiseScoreForArea("Lday", 45)).toBeNull();
+    expect(noiseScoreForArea("Lden", Number.NaN)).toBeNull();
   });
 });

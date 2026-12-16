@@ -76,9 +76,9 @@ describe("group08b registry", () => {
     expect(G08B_RASTER_FILE.saltspray).toBe("saltspray-walk-raster.json");
   });
 
-  it("serves fallback demo points (near + far per layer)", () => {
+  it("serves fallback demo hazard points per layer", () => {
     for (const def of GROUP08B_LAYERS) {
-      expect(def.fallbackPoints.length).toBeGreaterThanOrEqual(2);
+      expect(def.fallbackPoints.length).toBeGreaterThanOrEqual(1);
     }
   });
 

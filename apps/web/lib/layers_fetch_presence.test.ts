@@ -125,15 +125,6 @@ describe("honest-empty without fixtures (#802)", () => {
       });
       for (const id of ["asumedia", "accblack", "medre_gp", "sport_hall", "paaste"]) {
         const { status, body } = await getLayer(id);
-        if (id === "paaste") {
-          // Generic-snapshot family: no points file and no raster in an
-          // empty snapshot reads 500 -> the client's labeled verdict
-          // (paasteDemoStatus names EI OLE + rescue.ee check, pinned in
-          // layers_p4_honest_empty.test.ts) — the 500 names the layer.
-          expect(status).toBe(500);
-          expect(String((body as { error?: unknown }).error)).toContain("paaste");
-          continue;
-        }
         expect(status).toBe(200);
         expect(pointsOf(body)).toEqual([]);
         expect(body.provenance).toBe("empty");

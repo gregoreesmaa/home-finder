@@ -120,24 +120,22 @@ describe("discoveryPillars registry integrity", () => {
 });
 
 describe("combineDiscoveryPillars", () => {
-  it("prevents a 10-layer pillar from drowning a 2-layer pillar (hierarchical roll-up)", () => {
+  it("prevents an 8-layer pillar from drowning a 2-layer pillar (hierarchical roll-up)", () => {
     const grid = makeGrid(2, 1);
-    const tenEssentialLayers: LayerId[] = [
+    const eightEssentialLayers: LayerId[] = [
       "grocery",
-      "dailyshop",
       "poi_pharmacy",
-      "medre_gp",
-      "healthcare",
       "thirdplace",
       "culture",
       "postal",
-      "poi_post",
       "libraries",
+      "sport_hall",
+      "sport_pool",
     ];
-    const twoGreenLayers: LayerId[] = ["parks", "tervise"];
+    const twoGreenLayers: LayerId[] = ["parks", "sport_field"];
 
     const built: BuiltRaster[] = [
-      ...tenEssentialLayers.map((id) => makeRaster(id, 2, 1, [100, 100])),
+      ...eightEssentialLayers.map((id) => makeRaster(id, 2, 1, [100, 100])),
       ...twoGreenLayers.map((id) => makeRaster(id, 2, 1, [20, 20])),
     ];
 
@@ -148,12 +146,12 @@ describe("combineDiscoveryPillars", () => {
     });
 
     // Essentials pillar = 0.75 * 100 + 0.25 * 100 = 100; Green pillar = 20.
-    // Equal pillar weights -> exact 60, NOT flat 12-layer average 86.7.
+    // Equal pillar weights -> exact 60, NOT flat 10-layer average 84.
     expect(result.pillarMeans.essentials[0]).toBeCloseTo(100, 6);
     expect(result.pillarMeans.green[0]).toBeCloseTo(20, 6);
     expect(result.field.mean[0]).toBeCloseTo(60, 6);
-    expect(result.field.known[0]).toBe(12);
-    expect(result.activeLayerCount).toBe(12);
+    expect(result.field.known[0]).toBe(10);
+    expect(result.activeLayerCount).toBe(10);
   });
 
   it("applies Tondi-style multimodal hub convergence bonus when >= 3 transit layers >= 65", () => {
@@ -166,7 +164,7 @@ describe("combineDiscoveryPillars", () => {
       makeRaster("gtfsstops", 3, 1, [75, 75, 98]),
       makeRaster("busmesh", 3, 1, [75, STANDARD_UNKNOWN, 98]),
       makeRaster("delay-morning", 3, 1, [75, STANDARD_UNKNOWN, 98]),
-      makeRaster("shed-15-peak", 3, 1, [STANDARD_UNKNOWN, STANDARD_UNKNOWN, 98]),
+      makeRaster("delay-evening", 3, 1, [STANDARD_UNKNOWN, STANDARD_UNKNOWN, 98]),
     ];
 
     const weights = { ...zeroWeights(), transit: 1 };
@@ -188,7 +186,7 @@ describe("combineDiscoveryPillars", () => {
     const built: BuiltRaster[] = [
       makeRaster("grocery", 2, 1, [60, 100]),
       makeRaster("poi_pharmacy", 2, 1, [60, 47]),
-      makeRaster("medre_gp", 2, 1, [60, 47]),
+      makeRaster("culture", 2, 1, [60, 47]),
       makeRaster("thirdplace", 2, 1, [60, 47]),
     ];
 
@@ -214,7 +212,7 @@ describe("combineDiscoveryPillars", () => {
       makeRaster("transit", 2, 1, [72, 94]),
       makeRaster("parks", 2, 1, [72, 94]),
       makeRaster("noise", 2, 1, [72, 50]),
-      makeRaster("schools", 2, 1, [72, 50]),
+      makeRaster("ehis_school", 2, 1, [72, 50]),
     ];
 
     const weights = {
@@ -237,19 +235,19 @@ describe("combineDiscoveryPillars", () => {
     expect(result.field.spread[1]).toBeCloseTo(22, 6);
   });
 
-  it("dampens cells with severe Seveso/flood hazard via Objective Hazard Floor even when all pillars are 95", () => {
+  it("dampens cells with severe Seveso/odor hazard via Objective Hazard Floor even when all pillars are 95", () => {
     const grid = makeGrid(3, 1);
     // All 4 active pillars score 95 across all 3 cells -> baseMean = 95, with pearlSynergy 0.5 -> 99
     // Cell 0: seveso = 0 (severe hazard) -> multiplier = 0.55 -> 99 * 0.55 = 54.45
-    // Cell 1: floodzone = 14 (moderate-severe hazard) -> multiplier = 0.55 + 0.45 * (14/35) = 0.73 -> 99 * 0.73 = 72.27
-    // Cell 2: seveso = 80, floodzone = 90 (safe) -> no dampening -> 99
+    // Cell 1: odorsrc = 14 (moderate-severe hazard) -> multiplier = 0.55 + 0.45 * (14/35) = 0.73 -> 99 * 0.73 = 72.27
+    // Cell 2: seveso = 80, odorsrc = 90 (safe) -> no dampening -> 99
     const built: BuiltRaster[] = [
       makeRaster("transit", 3, 1, [95, 95, 95]),
       makeRaster("parks", 3, 1, [95, 95, 95]),
-      makeRaster("schools", 3, 1, [95, 95, 95]),
+      makeRaster("ehis_school", 3, 1, [95, 95, 95]),
       makeRaster("walkability", 3, 1, [95, 95, 95]),
       makeRaster("seveso", 3, 1, [0, 80, 80]),
-      makeRaster("floodzone", 3, 1, [90, 14, 90]),
+      makeRaster("odorsrc", 3, 1, [90, 14, 90]),
     ];
 
     const weights = {
@@ -389,14 +387,14 @@ describe("inspectDiscoveryCell", () => {
     const built: BuiltRaster[] = [
       makeRaster("transit", 2, 1, [80, 80]),
       makeRaster("parks", 2, 1, [80, 80]),
-      makeRaster("schools", 2, 1, [80, 80]),
+      makeRaster("ehis_school", 2, 1, [80, 80]),
       makeRaster("walkability", 2, 1, [80, 80]),
       makeRaster("seveso", 2, 1, [0, 90]),
-      makeRaster("floodzone", 2, 1, [14, 90]),
+      makeRaster("odorsrc", 2, 1, [14, 90]),
       makeRaster("noise", 2, 1, [20, 80]),
       makeRaster("cycling", 2, 1, [32, 70]),
       makeRaster("grocery", 2, 1, [48, 70]),
-      makeRaster("daylight", 2, 1, [55, 70]),
+      makeRaster("dayopen", 2, 1, [55, 70]),
     ];
 
     const weights = {
@@ -409,11 +407,11 @@ describe("inspectDiscoveryCell", () => {
 
     const titles: Record<string, string> = {
       seveso: "Seveso ohuala",
-      floodzone: "Üleujutusala",
+      odorsrc: "Lõhnaallikad",
       noise: "Liiklusmüra",
       cycling: "Rattateed",
       grocery: "Toidupoed",
-      daylight: "Päevavalgus",
+      dayopen: "Taevaavatus",
     };
 
     const withFloor = combineDiscoveryPillars(built, grid, weights, {
@@ -435,11 +433,11 @@ describe("inspectDiscoveryCell", () => {
       pointsLost: 33,
     });
 
-    // Bottom 4 layers strictly < 55, ascending: seveso (0), floodzone (14), noise (20), cycling (32).
-    // grocery (48) is 5th so truncated; daylight (55) is excluded (>= 55).
+    // Bottom 4 layers strictly < 55, ascending: seveso (0), odorsrc (14), noise (20), cycling (32).
+    // grocery (48) is 5th so truncated; dayopen (55) is excluded (>= 55).
     expect(insp0!.topWeaknesses).toEqual([
       { id: "seveso", title: "Seveso ohuala", score: 0 },
-      { id: "floodzone", title: "Üleujutusala", score: 14 },
+      { id: "odorsrc", title: "Lõhnaallikad", score: 14 },
       { id: "noise", title: "Liiklusmüra", score: 20 },
       { id: "cycling", title: "Rattateed", score: 32 },
     ]);
@@ -505,5 +503,46 @@ describe("inspectDiscoveryCell", () => {
     expect(calm!.topStrengths).toEqual([{ id: "ehitus", title: "Ehitusload", score: 90 }]);
     expect(calm!.topWeaknesses).toEqual([]);
     expect(calm!.regretFlags).toEqual([]);
+  });
+
+  it("treats sparse-255 ehitus as 100 on known land cells while preserving NaN on nodata cells", () => {
+    const grid = makeGrid(3, 1);
+    // Cell 0 (lon 24.6): known land cell (parks=80, ehis_school=60), ehitus=255 -> ehitus treated as 100 -> family=(60+100)/2=80
+    // Cell 1 (lon 24.75): known land cell (parks=80, ehis_school=255), ehitus=255 -> ehitus treated as 100 -> family=100
+    // Cell 2 (lon 24.9): nodata cell (all active layers 255) -> stays NaN, known=0
+    const built: BuiltRaster[] = [
+      makeRaster("parks", 3, 1, [80, 80, STANDARD_UNKNOWN]),
+      makeRaster("ehis_school", 3, 1, [60, STANDARD_UNKNOWN, STANDARD_UNKNOWN]),
+      makeRaster("ehitus", 3, 1, [STANDARD_UNKNOWN, STANDARD_UNKNOWN, STANDARD_UNKNOWN]),
+    ];
+    const weights = { ...zeroWeights(), green: 1, family: 1 };
+
+    const result = combineDiscoveryPillars(built, grid, weights, {
+      pearlSynergy: 0,
+      hazardFloor: false,
+    });
+
+    expect(result.pillarMeans.family[0]).toBeCloseTo(80, 6);
+    expect(result.pillarMeans.family[1]).toBeCloseTo(100, 6);
+    expect(Number.isNaN(result.pillarMeans.family[2])).toBe(true);
+    expect(result.field.mean[0]).toBeCloseTo(80, 6);
+    expect(result.field.mean[1]).toBeCloseTo(90, 6);
+    expect(Number.isNaN(result.field.mean[2])).toBe(true);
+    expect(result.field.known[2]).toBe(0);
+
+    const titles: Record<string, string> = {
+      parks: "Pargid",
+      ehis_school: "Koolid",
+      ehitus: "Ehitusload",
+    };
+
+    const insp0 = inspectDiscoveryCell(result, built, titles, 24.6, 59.425);
+    expect(insp0).not.toBeNull();
+    expect(insp0!.pillars.find((p) => p.id === "family")?.score).toBeCloseTo(80, 6);
+    expect(insp0!.topStrengths[0]).toEqual({ id: "ehitus", title: "Ehitusload", score: 100 });
+    expect(insp0!.regretFlags).toEqual([]);
+
+    // Nodata cell returns null
+    expect(inspectDiscoveryCell(result, built, titles, 24.9, 59.425)).toBeNull();
   });
 });

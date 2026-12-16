@@ -80,12 +80,12 @@ export const NOISE_NO_RASTER = true;
 export const NOISE_NO_METRO = true;
 
 /**
-/**
  * Strategic-noise band tables (issue #807) — byte parity with
  * LDEN_BANDS / LNIGHT_BANDS / LDEN_LOUD / LNIGHT_LOUD in
- * services/scoring/dims_p4_noisemap.py. band_db IS the contour upper
- * bound (MYRAKLASS steps 45/50/55…), so the scorer's _band_score
- * applies verbatim; min-wins across legs happens in zones807.
+ * services/scoring/dims_p4_noisemap.py. band_db is the 5 dB LOWER
+ * bound (45 = 45–49.9 dB), so the buyer-conservative upper edge is
+ * bandDb + 4.9 (matching parse_myraklass); min-wins across legs
+ * happens in zones807.
  */
 export const NOISE_LDEN_BANDS: Array<[number, number]> = [
   [45, 85],
@@ -105,7 +105,7 @@ export function noiseScoreForArea(leg: string, bandDb: number): number | null {
   const bands = leg === "Lden" ? NOISE_LDEN_BANDS : leg === "Lnight" ? NOISE_LNIGHT_BANDS : null;
   if (!bands || !Number.isFinite(bandDb)) return null;
   for (const [limit, pts] of bands) {
-    if (bandDb <= limit) return pts;
+    if (bandDb + 4.9 <= limit) return pts;
   }
   return leg === "Lden" ? NOISE_LDEN_LOUD : NOISE_LNIGHT_LOUD;
 }

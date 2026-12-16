@@ -294,7 +294,9 @@ export function datexStatusLine(
 ): string {
   const vintage = age !== null ? `; vanus ${age}` : "";
   const tail =
-    pointCount > 0 ? `${pointCount} punkti` : "olukorrad geomeetriata";
+    pointCount > 0 || isDatexGeoLayer(layer)
+      ? `${pointCount} punkti`
+      : "olukorrad geomeetriata";
   return `TarkTee DATEX ${datexStatusNoun(layer)} (${DATEX_WINDOW_ET[layer]}${vintage}) · ${tail}`;
 }
 

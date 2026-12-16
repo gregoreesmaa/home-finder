@@ -4,7 +4,7 @@
 // observed values appear only in docs/p4_senscom.md. No network: temp
 // files only, never the real /tmp/hf-senscom tree.
 
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -108,7 +108,6 @@ describe("senscomPointsIn", () => {
 describe("senscom extract path", () => {
   it("defaults to the scorer's cache file (operator step target)", () => {
     expect(senscomCacheDir().endsWith("hf-senscom")).toBe(true);
-    expect(senscomSnapshotPath()).toBe(join(senscomCacheDir(), SENSCOM_SNAPSHOT_NAME));
     delete process.env.SENSCOM_SNAPSHOT_PATH;
     expect(senscomSnapshotPath()).toContain(SENSCOM_SNAPSHOT_NAME);
   });
@@ -120,6 +119,33 @@ describe("senscom extract path", () => {
       expect((await loadSenscomSnapshot())?.points).toHaveLength(3);
     } finally {
       delete process.env.SENSCOM_SNAPSHOT_PATH;
+    }
+  });
+
+  it("checks snapshotDir/senscom before falling back to tmpdir when SENSCOM_SNAPSHOT_PATH is unset", async () => {
+    const prevSnap = process.env.HF_SNAPSHOT_DIR;
+    const prevSenscom = process.env.SENSCOM_SNAPSHOT_PATH;
+    const dir = await mkdtemp(join(tmpdir(), "hf-snap-senscom-"));
+    dirs.push(dir);
+    try {
+      delete process.env.SENSCOM_SNAPSHOT_PATH;
+      process.env.HF_SNAPSHOT_DIR = dir;
+      expect(senscomSnapshotPath()).toBe(join(senscomCacheDir(), SENSCOM_SNAPSHOT_NAME));
+
+      const senscomDir = join(dir, "senscom");
+      await mkdir(senscomDir, { recursive: true });
+      const snapFile = join(senscomDir, SENSCOM_SNAPSHOT_NAME);
+      await writeFile(snapFile, JSON.stringify(syntheticExtract()));
+      expect(senscomSnapshotPath()).toBe(snapFile);
+      expect((await loadSenscomSnapshot())?.points).toHaveLength(3);
+
+      process.env.SENSCOM_SNAPSHOT_PATH = "/custom/senscom.json";
+      expect(senscomSnapshotPath()).toBe("/custom/senscom.json");
+    } finally {
+      if (prevSnap === undefined) delete process.env.HF_SNAPSHOT_DIR;
+      else process.env.HF_SNAPSHOT_DIR = prevSnap;
+      if (prevSenscom === undefined) delete process.env.SENSCOM_SNAPSHOT_PATH;
+      else process.env.SENSCOM_SNAPSHOT_PATH = prevSenscom;
     }
   });
 });
